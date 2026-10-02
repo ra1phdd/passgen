@@ -294,3 +294,127 @@ for _, tt := range tests {
 - Не оптимизируйте без измерений. Используйте профилирование (`pprof`) и бенчмарки перед оптимизацией.
 - Избегайте преждевременной оптимизации — сначала сделайте код правильным и читаемым.
 - Пишите бенчмарки для критичных по производительности участков.
+
+## Документация
+
+### Структура документации
+
+**Все документы двуязычные** — английская и русская версии в отдельных директориях:
+
+```
+/
+├── README.md              # Английский с красивой шапкой
+├── README.ru.md           # Русский с красивой шапкой
+├── LICENSE                # MIT License
+└── docs/
+    ├── en/                # Английская документация
+    │   ├── API.md
+    │   ├── ARCHITECTURE.md
+    │   ├── CONFIGURATION.md
+    │   ├── CONTRIBUTING.md
+    │   ├── DEPLOYMENT.md
+    │   ├── DEVELOPMENT.md
+    │   ├── OPERATIONS.md
+    │   └── SECURITY.md
+    └── ru/                # Русская документация
+        ├── API.md
+        ├── ARCHITECTURE.md
+        ├── CONFIGURATION.md
+        ├── CONTRIBUTING.md
+        ├── DEPLOYMENT.md
+        ├── DEVELOPMENT.md
+        ├── OPERATIONS.md
+        └── SECURITY.md
+```
+
+### Правила именования
+
+- ✅ **Все файлы документации в UPPERCASE**: `API.md`, `CONFIGURATION.md`, `DEPLOYMENT.md`
+- ✅ **Только английский по умолчанию**: базовые файлы без суффикса — английские
+- ✅ **Два языка**: `docs/en/` для английского, `docs/ru/` для русского
+- ✅ **README только в корне**: нет `docs/README.md`
+- ❌ **Не используйте маленькие буквы**: `configuration.md` → `CONFIGURATION.md`
+
+### Шапки документов
+
+**Каждый файл документации должен иметь языковую шапку по центру:**
+
+```markdown
+<div align="center">
+
+**English** | [Русский](../ru/FILENAME.md)
+
+</div>
+```
+
+Или для русской версии:
+
+```markdown
+<div align="center">
+
+[English](../en/FILENAME.md) | **Русский**
+
+</div>
+```
+
+### Шапка README
+
+README файлы должны иметь красивую шапку с бейджами:
+
+```markdown
+<div align="center">
+<h1>Project Name</h1>
+<p>Short description of the project</p>
+
+<p>
+    <img src="https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat&logo=go&logoColor=white" alt="Go">
+    <img src="https://img.shields.io/badge/Node.js-22+-339933?style=flat&logo=node.js&logoColor=white" alt="Node.js">
+    <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
+</p>
+
+**English** | [Русский](README.ru.md)
+</div>
+```
+
+### Перекрёстные ссылки
+
+**Важно:** Русские документы ссылаются только на русские, английские — только на английские.
+
+❌ **Неправильно:**
+```markdown
+<!-- В русском документе -->
+См. [Configuration](../en/CONFIGURATION.md)
+```
+
+✅ **Правильно:**
+```markdown
+<!-- В русском документе -->
+См. [Конфигурация](CONFIGURATION.md)
+```
+
+**Переключение языков только в шапках документов.**
+
+### Секции README
+
+Обязательные секции для корневых README файлов:
+
+1. **Шапка** с названием, описанием, бейджами и переключением языков
+2. **Features** — ключевые возможности проекта
+3. **Quick Start** — быстрый старт для разработки
+4. **Installation** — варианты установки:
+   - Precompiled binaries
+   - Docker images
+   - Building from source
+5. **Documentation** — ссылки на документы в `docs/en/` или `docs/ru/`
+6. **Contributing** — ссылка на `docs/en/CONTRIBUTING.md` или `docs/ru/CONTRIBUTING.md`
+7. **License** — ссылка на LICENSE файл
+
+### Добавление нового документа
+
+При создании нового документа:
+
+1. Создайте английскую версию: `docs/en/NEWDOC.md`
+2. Создайте русскую версию: `docs/ru/NEWDOC.md`
+3. Добавьте языковую шапку в оба файла
+4. Обновите ссылки в README файлах (если нужно)
+5. Убедитесь, что внутренние ссылки указывают на документы того же языка

@@ -1,3 +1,9 @@
+<div align="center">
+
+**English** | [Русский](../ru/DEPLOYMENT.md)
+
+</div>
+
 # Production deployment
 
 ## Recommended topology
@@ -20,7 +26,7 @@ passgen container :8090 (private backend listener)
 named volume /var/lib/passgen/passgen.db
 ```
 
-Nginx is the only public service. The Compose stack does not publish the backend listener. The application container runs as UID/GID `65534` and the image prepares `/var/lib/passgen` for the named SQLite volume.
+Nginx is the only public service. The Compose stack does not publish the backend listener. The application container runs as UID/GID `65532` and the image prepares `/var/lib/passgen` for the named SQLite volume.
 
 ## First deployment
 

@@ -1,3 +1,9 @@
+<div align="center">
+
+**English** | [Русский](../ru/CONFIGURATION.md)
+
+</div>
+
 # Configuration
 
 Configuration is loaded from defaults, optional `config.yaml`/`.security.yaml`, `.env`, and process environment according to the `github.com/ra1phdd/config` package. Environment variables are the preferred deployment interface. A production process must provide both long-lived secret values and must not use ephemeral secrets.

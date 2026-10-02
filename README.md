@@ -1,8 +1,15 @@
-# Passgen
+<div align="center">
+<h1>Passgen</h1>
+<p>Self-hosted password generator that derives passwords in-browser without storing them anywhere</p>
 
-Passgen is a self-hosted password generator for people who do not want service passwords stored anywhere. A password is derived in the browser from a master password, a canonical domain, an account identifier, and the selected domain rules. The generated value is kept only in browser memory until the user closes it.
+<p>
+    <img src="https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat&logo=go&logoColor=white" alt="Go">
+    <img src="https://img.shields.io/badge/Node.js-22+-339933?style=flat&logo=node.js&logoColor=white" alt="Node.js">
+    <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
+</p>
 
-[Русская версия](README.ru.md)
+**English** | [Русский](README.ru.md)
+</div>
 
 ## Features
 
@@ -69,24 +76,63 @@ docker compose up -d
 docker compose logs -f passgen
 ```
 
-The stack exposes Nginx on ports 80 and 443 and keeps the Go listeners on the Compose network. Read [docs/deployment.md](docs/deployment.md) before exposing it publicly.
+The stack exposes Nginx on ports 80 and 443 and keeps the Go listeners on the Compose network. Read [the deployment guide](docs/en/DEPLOYMENT.md) before exposing it publicly.
+
+## Installation
+
+### Precompiled binaries
+
+Precompiled binaries are not yet available. Follow the building from source instructions below.
+
+### Docker images
+
+Pull the latest image:
+
+```bash
+docker pull ghcr.io/ra1phdd/passgen:latest
+```
+
+Or use the production Docker Compose stack in `deploy/`.
+
+### Building from source
+
+Requirements: Go 1.27.1+, Node.js 22+, npm
+
+```bash
+# Clone the repository
+git clone https://github.com/ra1phdd/passgen.git
+cd passgen
+
+# Build frontend
+npm ci --prefix web
+npm run build --prefix web
+
+# Build backend
+go build -o passgen ./cmd/main
+
+# Run
+./passgen
+```
 
 ## Documentation
 
-The documentation index is in [docs/README.md](docs/README.md). It covers the architecture, configuration, API, threat model, development workflow, operations, backups, and production deployment.
+Full documentation:
+- [Configuration](docs/en/CONFIGURATION.md)
+- [Deployment](docs/en/DEPLOYMENT.md)
+- [Architecture](docs/en/ARCHITECTURE.md)
+- [API Reference](docs/en/API.md)
+- [Security & Threat Model](docs/en/SECURITY.md)
+- [Development Guide](docs/en/DEVELOPMENT.md)
+- [Operations](docs/en/OPERATIONS.md)
+- [Base Path Configuration](docs/en/BASE_PATH.md)
 
-## Development checks
+## Contributing
 
-```bash
-go test ./...
-golangci-lint run --fix
-golangci-lint run
-npm run build --prefix web
-docker build --tag passgen:local .
-```
-
-The repository follows vertical slices with ports and adapters. `cmd/` is the composition root; business logic belongs under `internal/entities/<entity>/service`.
+Contributions are welcome! Please read our [Contributing Guide](docs/en/CONTRIBUTING.md) for details on:
+- Development workflow and testing requirements
+- Code style and architectural principles
+- Pull request process
 
 ## License
 
-No license has been selected yet. Add a license file before distributing a public release.
+This project is licensed under the MIT License - see the [LICENSE](LICENSE) file for details.

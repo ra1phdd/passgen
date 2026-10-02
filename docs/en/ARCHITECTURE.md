@@ -1,3 +1,9 @@
+<div align="center">
+
+**English** | [Русский](../ru/ARCHITECTURE.md)
+
+</div>
+
 # Architecture
 
 ## Runtime topology

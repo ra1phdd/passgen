@@ -1,3 +1,9 @@
+<div align="center">
+
+**English** | [Русский](../ru/API.md)
+
+</div>
+
 # HTTP API
 
 The public API is served by the backend listener and is normally reached through the frontend origin. JSON request bodies reject unknown fields. API errors have the form `{"error":"public message"}`. Authentication uses cookies set by login or registration.

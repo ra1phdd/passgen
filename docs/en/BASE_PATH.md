@@ -1,51 +1,57 @@
-# Base URL Configuration
+<div align="center">
 
-Passgen поддерживает деплой на поддиректорию (например `https://example.com/passgen`).
+**English** | [Русский](../ru/BASE_PATH.md)
+
+</div>
+
+# Base Path Configuration
+
+Passgen supports deployment on a subdirectory (e.g., `https://example.com/passgen`).
 
 ## Backend Configuration
 
-Установите переменную окружения:
+Set the environment variable:
 
 ```bash
 export PASSGEN_BASE_PATH=/passgen
 ```
 
-Или в `.env`:
+Or in `.env`:
 
-```
+```dotenv
 PASSGEN_BASE_PATH=/passgen
 ```
 
-Backend автоматически добавит этот префикс ко всем маршрутам:
+The backend automatically adds this prefix to all routes:
 - `/passgen/api/auth/login/start`
 - `/passgen/api/vault/items`
-- и т.д.
+- etc.
 
 ## Frontend Configuration
 
-Установите переменную окружения перед сборкой:
+Set the environment variable before building:
 
 ```bash
 export VITE_BASE_PATH=/passgen
 npm run build
 ```
 
-Или создайте `web/.env`:
+Or create `web/.env`:
 
-```
+```dotenv
 VITE_BASE_PATH=/passgen
 ```
 
-Vite автоматически настроит:
-- Правильные пути для статических ресурсов
-- Корректный `base` для роутинга
-- API запросы на правильные endpoints
+Vite automatically configures:
+- Correct paths for static resources
+- Correct `base` for routing
+- API requests to correct endpoints
 
 ## Example: Deploy to /passgen
 
 ### 1. Backend (`.env`)
 
-```bash
+```dotenv
 PASSGEN_BASE_PATH=/passgen
 PASSGEN_PUBLIC_ORIGIN=https://example.com
 PASSGEN_BACKEND_ADDR=127.0.0.1:8090
@@ -55,7 +61,7 @@ PASSGEN_BACKEND_PROXY_URL=http://127.0.0.1:8090
 
 ### 2. Frontend (`web/.env`)
 
-```bash
+```dotenv
 VITE_BASE_PATH=/passgen
 ```
 
@@ -85,9 +91,9 @@ location /passgen/ {
 
 ## Root Deployment (Default)
 
-Для деплоя на корень домена просто оставьте `PASSGEN_BASE_PATH` пустым или не устанавливайте его:
+For root domain deployment, simply leave `PASSGEN_BASE_PATH` empty or don't set it:
 
-```bash
+```dotenv
 # Backend - no BASE_PATH needed
 PASSGEN_PUBLIC_ORIGIN=https://example.com
 
@@ -112,8 +118,8 @@ npm run dev -- --port 5173
 
 ## Important Notes
 
-- ⚠️ `BASE_PATH` должен начинаться с `/` и НЕ заканчиваться `/`
-- ✅ Правильно: `/passgen`, `/app/vault`
-- ❌ Неправильно: `passgen`, `/passgen/`, `passgen/`
-- Backend и Frontend должны использовать одинаковый `BASE_PATH`
-- После изменения `VITE_BASE_PATH` необходимо пересобрать frontend
+- ⚠️ `BASE_PATH` must start with `/` and NOT end with `/`
+- ✅ Correct: `/passgen`, `/app/vault`
+- ❌ Incorrect: `passgen`, `/passgen/`, `passgen/`
+- Backend and Frontend must use the same `BASE_PATH`
+- After changing `VITE_BASE_PATH`, you must rebuild the frontend

@@ -1,3 +1,9 @@
+<div align="center">
+
+**English** | [Русский](../ru/OPERATIONS.md)
+
+</div>
+
 # Operations
 
 ## Logs

@@ -1,3 +1,9 @@
+<div align="center">
+
+**English** | [Русский](../ru/DEVELOPMENT.md)
+
+</div>
+
 # Development
 
 ## Prerequisites

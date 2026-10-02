@@ -1,3 +1,9 @@
+<div align="center">
+
+**English** | [Русский](../ru/SECURITY.md)
+
+</div>
+
 # Security model
 
 ## What the database contains

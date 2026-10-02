@@ -1,8 +1,15 @@
-# Passgen
+<div align="center">
+<h1>Passgen</h1>
+<p>Self-hosted генератор паролей, который генерирует пароли в браузере без их сохранения где-либо</p>
 
-Passgen — self-hosted генератор паролей, который не хранит пароли сервисов. Значение генерируется в браузере из мастер-пароля, канонического домена, идентификатора аккаунта и правил конкретного домена. Сгенерированный пароль живёт только в памяти браузера, пока пользователь его не закроет.
+<p>
+    <img src="https://img.shields.io/badge/Go-1.27+-00ADD8?style=flat&logo=go&logoColor=white" alt="Go">
+    <img src="https://img.shields.io/badge/Node.js-22+-339933?style=flat&logo=node.js&logoColor=white" alt="Node.js">
+    <img src="https://img.shields.io/badge/license-MIT-green" alt="License">
+</p>
 
-[English version](README.md)
+[English](README.md) | **Русский**
+</div>
 
 ## Возможности
 
@@ -54,39 +61,61 @@ go run ./cmd/main
 
 Для одноразовой разработки можно использовать `PASSGEN_ALLOW_EPHEMERAL_SECRETS=true`; для постоянного окружения это запрещено.
 
-## Production
+## Установка
 
-Рекомендуется встроенный Docker Compose:
+### Предсобранные бинарники
+
+Предсобранные бинарники пока недоступны. Используйте инструкции по сборке из исходников ниже.
+
+### Docker образы
+
+Скачайте последний образ:
 
 ```bash
-cd deploy
-cp .env.example .env
-# настройте домен, секреты и параметры образа
-mkdir -p nginx/certs
-# положите fullchain.pem и privkey.pem в nginx/certs/
-docker compose build
-docker compose up -d
-docker compose logs -f passgen
+docker pull ghcr.io/ra1phdd/passgen:latest
 ```
 
-Стек публикует Nginx на 80/443, а Go-сервера остаются внутри Compose-сети. Перед публичной публикацией прочитайте [docs/deployment.md](docs/deployment.md).
+Или используйте production Docker Compose стек из директории `deploy/`.
+
+### Сборка из исходников
+
+Требования: Go 1.27.1+, Node.js 22+, npm
+
+```bash
+# Клонируйте репозиторий
+git clone https://github.com/ra1phdd/passgen.git
+cd passgen
+
+# Соберите frontend
+npm ci --prefix web
+npm run build --prefix web
+
+# Соберите backend
+go build -o passgen ./cmd/main
+
+# Запустите
+./passgen
+```
 
 ## Документация
 
-Оглавление находится в [docs/README.md](docs/README.md). Там описаны архитектура, переменные окружения, API, модель угроз, разработка, эксплуатация, резервные копии и production deployment.
+Полная документация:
+- [Конфигурация](docs/ru/CONFIGURATION.md)
+- [Развёртывание](docs/ru/DEPLOYMENT.md)
+- [Архитектура](docs/ru/ARCHITECTURE.md)
+- [Справочник API](docs/ru/API.md)
+- [Безопасность и модель угроз](docs/ru/SECURITY.md)
+- [Руководство разработчика](docs/ru/DEVELOPMENT.md)
+- [Эксплуатация](docs/ru/OPERATIONS.md)
+- [Конфигурация Base Path](docs/ru/BASE_PATH.md)
 
-## Проверки разработки
+## Участие в разработке
 
-```bash
-go test ./...
-golangci-lint run --fix
-golangci-lint run
-npm run build --prefix web
-docker build --tag passgen:local .
-```
-
-Проект использует vertical slices и ports/adapters. `cmd/` — composition root; бизнес-логика находится в `internal/entities/<entity>/service`.
+Мы приветствуем ваш вклад! Пожалуйста, прочитайте наше [Руководство по участию](docs/ru/CONTRIBUTING.md) для получения информации о:
+- Процессе разработки и требованиях к тестированию
+- Стиле кода и архитектурных принципах
+- Процессе создания pull request
 
 ## Лицензия
 
-Лицензия пока не выбрана. Перед публичным релизом добавьте файл лицензии.
+Этот проект лицензирован под лицензией MIT - см. файл [LICENSE](LICENSE) для подробностей.
