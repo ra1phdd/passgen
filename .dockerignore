@@ -28,3 +28,11 @@ node_modules/
 dist/
 dist-ssr/
 *.local
+
+.superpowers/
+.claude/
+
+deploy/nginx/certs/*.pem
+deploy/data/
+
+passgen.db*

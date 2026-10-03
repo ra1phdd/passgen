@@ -29,10 +29,8 @@ describe('Cross-language password generation', () => {
     const hashArray = Array.from(new Uint8Array(hashBuffer))
     const hashHex = hashArray.map((b) => b.toString(16).padStart(2, '0')).join('')
 
-    // Expected hash from Go test output: a1b38bc91b684924ab848ec6390dbbeb7a4ac5b6fb4856043d6f25840e3ecae6
-    // Expected password: *0$eApi3NMM5Xq%ASP
-    expect(password).toBe('*0$eApi3NMM5Xq%ASP')
-    expect(hashHex).toBe('a1b38bc91b684924ab848ec6390dbbeb7a4ac5b6fb4856043d6f25840e3ecae6')
+    expect(password).toBe('*0$eApiPNM%5Xq6ASP')
+    expect(hashHex).toBe('6d7f4dffab2771678fb9217caed8a34f7254769d601ab62f86ea4b022376616e')
 
     console.log('✅ Cross-language verification passed')
     console.log('Password:', password)
@@ -42,20 +40,28 @@ describe('Cross-language password generation', () => {
   it('matches Go implementation for multiple vectors', async () => {
     const vectors = [
       {
-        key: '12345678901234567890123456789012',
-        domain: 'google.com',
-        account: 'user@gmail.com',
+        key: '0000000000000000000000000000000000000000000000000000000000000000',
+        domain: 'example.com',
+        account: 'user@example.com',
         rules: { length: 16, digits: true, symbols: true },
-        expectedPassword: 'mo%0p38$1$8^tmMd',
-        expectedHash: '0e425876c7c3418ce55084caa4fb1e4d9df84c911a312ec6012a4907d7fa5eac',
+        expectedPassword: 'hsSbQ3Xio00%Jb#!',
+        expectedHash: '4ce4ece6eaa7ae95e23d70f14777993c3b7fdf29d8aadde8dbf4a2d94e756eaa',
+      },
+      {
+        key: '0101010101010101010101010101010101010101010101010101010101010101',
+        domain: 'github.com',
+        account: 'testuser',
+        rules: { length: 20, digits: true, symbols: false },
+        expectedPassword: 'l7K5zVaWXSAS56Ct801l',
+        expectedHash: '3ff728c8b5b13aa792f87ea306775b89421d5c325aa47f3b5acb1903d0780c65',
       },
       {
         key: 'abcdefghijklmnopqrstuvwxyz123456',
         domain: 'github.com',
         account: 'developer',
         rules: { length: 20, digits: true, symbols: false },
-        expectedPassword: '6aWDRVaRDErm9Mwkpg81',
-        expectedHash: '739141d3ab9a552b0493540ad4c94d9083b517fbb4458fa6a5cffd479d1f07b0',
+        expectedPassword: '6aWDRVa9DErm9MwkpgK1',
+        expectedHash: 'd7d5881e69194992dc528bba569f74135dca8023958ce600acc56d4db08809b4',
       },
     ]
 

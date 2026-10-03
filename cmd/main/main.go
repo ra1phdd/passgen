@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"html"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -63,9 +64,15 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	if cfg.OpaqueServerMaterial.String() == "" {
+		log.Error("CRITICAL: Using ephemeral OPAQUE server material - all users will lose access on restart!")
+	}
 	totpKey, err := loadSecretKey(cfg.TOTPEncryptionKey.String())
 	if err != nil {
 		return fmt.Errorf("load TOTP encryption key: %w", err)
+	}
+	if cfg.TOTPEncryptionKey.String() == "" {
+		log.Error("CRITICAL: Using ephemeral TOTP encryption key - all TOTP secrets will be lost on restart!")
 	}
 	totpService, err := security.NewTOTPService(totpKey)
 	if err != nil {
@@ -82,20 +89,53 @@ func run() error {
 		return err
 	}
 
-	// Rate limiters: 5 requests per minute for auth, 10 for admin
-	authLimiter := ratelimit.New(rate.Limit(cfg.AuthRateLimit), 5)
+	// Keep discovery/session checks separate from credential attempts. A page reload
+	// may call setup/status repeatedly, while login and TOTP endpoints must remain strict.
+	authLimiter := ratelimit.New(rate.Limit(10.0/60.0), 10)
+	loginLimiter := ratelimit.New(rate.Limit(cfg.AuthRateLimit), 5)
+	registrationLimiter := ratelimit.New(rate.Limit(3.0/60.0), 3)
+	totpVerifyLimiter := ratelimit.New(rate.Limit(5.0/60.0), 5)
+	totpSetupLimiter := ratelimit.New(rate.Limit(10.0/60.0), 5)
+	sessionLimiter := ratelimit.New(rate.Limit(30.0/60.0), 10)
 	adminLimiter := ratelimit.New(rate.Limit(cfg.AdminRateLimit), 10)
+	setupLimiter := ratelimit.New(rate.Limit(2), 20)
 	getIP := func(r *http.Request) string {
 		return middleware.GetClientIP(r, cfg.TrustedProxyHeaders, cfg.TrustedProxyCIDRs)
 	}
 
 	authHandler := authhttp.New(auth, store, totpService, auditService, authhttp.Config{PublicOrigin: cfg.PublicOrigin, SessionIdle: cfg.SessionIdle, SessionAbsolute: cfg.SessionAbsolute, InviteTTL: cfg.InviteTTL, CookieSecure: cfg.CookieSecure, TLSEnabled: cfg.BackendTLSEnabled})
 	vaultHandler := vaulthttp.New(auth, store, cfg.PublicOrigin)
+
+	// Create backend API mux with base path support
 	api := http.NewServeMux()
-	api.Handle(cfg.BasePath+"/api/vault/", authHandler.Middleware(vaultHandler))
-	api.Handle(cfg.BasePath+"/api/auth/", authLimiter.Middleware(getIP)(authHandler.Middleware(authHandler)))
-	api.Handle(cfg.BasePath+"/api/admin/", adminLimiter.Middleware(getIP)(authHandler.Middleware(authHandler)))
-	api.Handle(cfg.BasePath+"/api/", authHandler.Middleware(authHandler))
+
+	// Strip base path from requests before passing to handlers
+	stripBasePath := func(h http.Handler) http.Handler {
+		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			if cfg.BasePath != "" && strings.HasPrefix(r.URL.Path, cfg.BasePath) {
+				r.URL.Path = strings.TrimPrefix(r.URL.Path, cfg.BasePath)
+			}
+			h.ServeHTTP(w, r)
+		})
+	}
+
+	api.Handle(cfg.BasePath+"/api/vault/", stripBasePath(authHandler.Middleware(vaultHandler)))
+	authHandlerWithLimit := func(limiter *ratelimit.Limiter) http.Handler {
+		return stripBasePath(limiter.Middleware(getIP)(authHandler.Middleware(authHandler)))
+	}
+	api.Handle(cfg.BasePath+"/api/auth/register/start", authHandlerWithLimit(registrationLimiter))
+	api.Handle(cfg.BasePath+"/api/auth/register/finish", authHandlerWithLimit(registrationLimiter))
+	api.Handle(cfg.BasePath+"/api/auth/login/start", authHandlerWithLimit(loginLimiter))
+	api.Handle(cfg.BasePath+"/api/auth/login/finish", authHandlerWithLimit(loginLimiter))
+	api.Handle(cfg.BasePath+"/api/auth/totp/verify", authHandlerWithLimit(totpVerifyLimiter))
+	api.Handle(cfg.BasePath+"/api/auth/totp/setup", authHandlerWithLimit(totpSetupLimiter))
+	api.Handle(cfg.BasePath+"/api/auth/totp/confirm", authHandlerWithLimit(totpSetupLimiter))
+	api.Handle(cfg.BasePath+"/api/auth/logout", authHandlerWithLimit(sessionLimiter))
+	api.Handle(cfg.BasePath+"/api/auth/", authHandlerWithLimit(authLimiter))
+	api.Handle(cfg.BasePath+"/api/admin/", stripBasePath(adminLimiter.Middleware(getIP)(authHandler.Middleware(authHandler))))
+	api.Handle(cfg.BasePath+"/api/setup/", stripBasePath(setupLimiter.Middleware(getIP)(authHandler.Middleware(authHandler))))
+	api.Handle(cfg.BasePath+"/api/", stripBasePath(authHandler.Middleware(authHandler)))
+
 	frontend, err := newFrontendHandler(cfg.FrontendBuildDir, cfg.BackendProxyURL, cfg.BasePath, cfg.FrontendTLSEnabled)
 	if err != nil {
 		return err
@@ -141,12 +181,15 @@ func newFrontendHandler(buildDir, backendProxyURL, basePath string, tlsEnabled b
 	}
 	apiProxy := httputil.NewSingleHostReverseProxy(target)
 	fileServer := http.FileServer(http.Dir(buildDir))
+
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// Strip base path for API requests
+		// Proxy API requests to backend
 		if strings.HasPrefix(r.URL.Path, basePath+"/api/") {
 			apiProxy.ServeHTTP(w, r)
 			return
 		}
+
+		// Security headers
 		w.Header().Set("Content-Security-Policy", "default-src 'self'; script-src 'self' 'wasm-unsafe-eval'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; object-src 'none'; base-uri 'self'; frame-ancestors 'none'; form-action 'self'")
 		w.Header().Set("X-Content-Type-Options", "nosniff")
 		w.Header().Set("Referrer-Policy", "no-referrer")
@@ -155,25 +198,42 @@ func newFrontendHandler(buildDir, backendProxyURL, basePath string, tlsEnabled b
 			w.Header().Set("Strict-Transport-Security", "max-age=31536000; includeSubDomains")
 		}
 
-		// Handle base path routing for frontend
-		requestPath := strings.TrimPrefix(r.URL.Path, basePath)
+		// Handle base path routing for static files
+		requestPath := r.URL.Path
+		if basePath != "" && strings.HasPrefix(requestPath, basePath) {
+			requestPath = strings.TrimPrefix(requestPath, basePath)
+		}
 		if requestPath == "" {
 			requestPath = "/"
 		}
 
-		path := filepath.Join(buildDir, filepath.Clean(requestPath))
-		if _, err := os.Stat(path); err != nil || requestPath == "/" {
-			requestPath = "/"
-		}
-		if requestPath == "/" {
-			index := filepath.Join(buildDir, "index.html")
-			if _, err := os.Stat(index); err != nil {
+		// Check if file exists
+		filePath := filepath.Join(buildDir, filepath.Clean(requestPath))
+		if _, err := os.Stat(filePath); err != nil || requestPath == "/" {
+			// Serve index.html for SPA routing
+			indexPath := filepath.Join(buildDir, "index.html")
+			if _, err := os.Stat(indexPath); err != nil {
 				http.Error(w, "frontend is not built", http.StatusServiceUnavailable)
 				return
 			}
-			http.ServeFile(w, r, index)
+
+			// Inject base path into index.html with HTML escaping
+			content, err := os.ReadFile(indexPath)
+			if err != nil {
+				http.Error(w, "cannot read index.html", http.StatusInternalServerError)
+				return
+			}
+
+			// Replace base-path meta tag with HTML escaping
+			htmlContent := string(content)
+			htmlContent = strings.Replace(htmlContent, `<meta name="base-path" content="" />`, `<meta name="base-path" content="`+html.EscapeString(basePath)+`" />`, 1)
+
+			w.Header().Set("Content-Type", "text/html; charset=utf-8")
+			w.Write([]byte(htmlContent))
 			return
 		}
+
+		// Serve static file
 		r.URL.Path = requestPath
 		fileServer.ServeHTTP(w, r)
 	}), nil

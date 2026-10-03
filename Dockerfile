@@ -2,11 +2,14 @@ FROM node:22-alpine AS web-build
 
 WORKDIR /web
 
+ARG VITE_BASE_PATH
+ARG PASSGEN_BASE_PATH
+
 COPY web/package.json web/package-lock.json ./
 RUN npm ci --omit=dev --prefer-offline --no-audit
 
 COPY web ./
-RUN npm run build
+RUN VITE_BASE_PATH="${VITE_BASE_PATH:-$PASSGEN_BASE_PATH}" npm run build
 
 
 FROM golang:1.27-alpine AS go-build

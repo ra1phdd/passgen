@@ -1,5 +1,8 @@
 // Client-side password generation matching backend algorithm
 
+// SYMBOL_ALPHABET must match backend internal/entities/vault/service/generator.go:SymbolAlphabet
+// Sites that reject any of these symbols MUST disable the symbols class entirely.
+// Per-symbol customization is out of MVP scope.
 const SYMBOL_ALPHABET = '!@#$%^&*_-+=';
 
 export interface PasswordRules {
@@ -17,12 +20,13 @@ export function validateRules(rules: PasswordRules): string | null {
     return 'Password length must be between 6 and 128';
   }
 
-  const classes = [];
-  if (rules.digits) classes.push('digits');
-  if (rules.symbols) classes.push('symbols');
+  // Count required character classes: letters are always included
+  let requiredClasses = 1; // letters (always enabled)
+  if (rules.digits) requiredClasses++;
+  if (rules.symbols) requiredClasses++;
 
-  if (rules.length < classes.length) {
-    return 'Password length is too short for enabled character classes';
+  if (rules.length < requiredClasses) {
+    return `Password length ${rules.length} is too short for ${requiredClasses} required character classes`;
   }
 
   return null;
@@ -152,9 +156,9 @@ export async function generatePassword(
   const normalizedDomain = normalizeDomain(domain);
   const normalizedAccount = normalizeAccount(account);
 
-  // Build alphabet
+  // Build alphabet and required character classes
   let alphabet = 'abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ';
-  const classes: string[] = [];
+  const classes: string[] = ['abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ']; // letters always included
 
   if (rules.digits) {
     alphabet += '0123456789';

@@ -14,7 +14,12 @@ import (
 	"golang.org/x/net/idna"
 )
 
-const symbolAlphabet = "!@#$%^&*_-+="
+const (
+	// SymbolAlphabet defines the fixed set of special characters for password generation.
+	// Sites that reject any of these symbols MUST disable the symbols class entirely.
+	// Per-symbol customization is out of MVP scope per specification section "Canonicalization and password rules".
+	SymbolAlphabet = "!@#$%^&*_-+="
+)
 
 var (
 	errInvalidDomain  = errors.New("invalid domain")
@@ -34,11 +39,31 @@ func DefaultRules() Rules {
 	return Rules{Length: 18, Digits: true, Symbols: true}
 }
 
-func (r Rules) validate() error {
+// Validate checks that rules are valid and can generate a password.
+func (r Rules) Validate() error {
 	if r.Length < 6 || r.Length > 128 {
 		return fmt.Errorf("%w: length must be between 6 and 128", errInvalidRules)
 	}
+
+	// Count required character classes: letters are always included
+	requiredClasses := 1 // letters (always enabled)
+	if r.Digits {
+		requiredClasses++
+	}
+	if r.Symbols {
+		requiredClasses++
+	}
+
+	if r.Length < requiredClasses {
+		return fmt.Errorf("%w: length %d is too short for %d required character classes",
+			errInvalidRules, r.Length, requiredClasses)
+	}
+
 	return nil
+}
+
+func (r Rules) validate() error {
+	return r.Validate()
 }
 
 // NormalizeDomain converts a URL-like value into a canonical hostname.
@@ -90,14 +115,14 @@ func GeneratePassword(key []byte, domain, account string, rules Rules) (string, 
 	}
 
 	alphabet := "abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
-	classes := make([]string, 0, 2)
+	classes := []string{"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"} // letters always included
 	if rules.Digits {
 		alphabet += "0123456789"
 		classes = append(classes, "0123456789")
 	}
 	if rules.Symbols {
-		alphabet += symbolAlphabet
-		classes = append(classes, symbolAlphabet)
+		alphabet += SymbolAlphabet
+		classes = append(classes, SymbolAlphabet)
 	}
 	if rules.Length < len(classes) {
 		return "", fmt.Errorf("%w: length is smaller than required classes", errInvalidRules)

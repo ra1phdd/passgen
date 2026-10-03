@@ -1,1 +1,7 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128"><rect width="128" height="128" rx="28" fill="#101621"/><path d="M37 58h54v40H37z" fill="#c9f1e4"/><path d="M48 58V44c0-9 7-16 16-16s16 7 16 16v14" fill="none" stroke="#c9f1e4" stroke-width="10" stroke-linecap="round"/><circle cx="64" cy="77" r="6" fill="#101621"/></svg>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 48 48" role="img" aria-labelledby="title">
+  <title id="title">Passgen</title>
+  <rect width="48" height="48" rx="9" fill="#101621"/>
+  <path d="M14 22h20v16H14z" fill="#ff9f0a"/>
+  <path d="M18 22v-5a6 6 0 0 1 12 0v5" fill="none" stroke="#ff9f0a" stroke-width="4" stroke-linecap="round"/>
+  <circle cx="24" cy="29" r="2.5" fill="#101621"/>
+</svg>

@@ -40,7 +40,7 @@ TOTP is required for administrators and optional for regular users. Backup codes
 
 ## Browser and PWA boundary
 
-The PWA caches only same-origin static shell resources. Service-worker code excludes `/api/` and therefore never caches sessions, ciphertexts, or authentication responses. A reload clears the in-memory export, vault, and password keys; generation needs a live authenticated session.
+The PWA caches only same-origin static shell resources. Service-worker code excludes `/api/` and therefore never caches sessions, ciphertexts, or authentication responses. The browser keeps the current unlock material in IndexedDB for at most 15 minutes of local inactivity, allowing reload without repeating the master password or TOTP challenge. Logout, unauthorized responses, and idle expiry clear it; generation still needs a live authenticated session.
 
 The application cannot defend against a fully compromised server that serves a modified JavaScript bundle. Such a server can capture a master password before OPAQUE processing. Protect the deployment host, image supply chain, TLS keys, OPAQUE material, and TOTP key. A separately audited browser extension or offline client would be needed for a stronger server-compromise boundary.
 

@@ -2,12 +2,17 @@ package http
 
 import (
 	"context"
-	"encoding/base64"
 	"encoding/json"
 	"net/http"
 	"strings"
 
+	"github.com/ra1phdd/passgen/internal/core/encoding"
 	"github.com/ra1phdd/passgen/internal/entities/vault/repository/sqlite"
+)
+
+const (
+	maxCiphertextSize = 4 << 10  // 4KB per item
+	maxVaultItems     = 10000    // max items per user
 )
 
 type Authenticator interface {
@@ -44,10 +49,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusUnauthorized, "sign in required")
 		return
 	}
-	if !canAccessVault(user) {
-		writeError(w, http.StatusForbidden, "administrator two-factor setup required")
-		return
-	}
 	switch {
 	case r.Method == http.MethodGet && r.URL.Path == "/api/vault/items":
 		h.list(w, r, user)
@@ -60,9 +61,6 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-func canAccessVault(user sqlite.User) bool {
-	return user.Role != "admin" || user.TOTPEnabled
-}
 
 type itemDTO struct {
 	ID         string `json:"id"`
@@ -79,9 +77,9 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request, user sqlite.User)
 	}
 	response := make([]itemDTO, 0, len(items))
 	for _, item := range items {
-		response = append(response, itemDTO{ID: item.ID, Nonce: encode(item.Nonce), Ciphertext: encode(item.Ciphertext), Version: item.Version})
+		response = append(response, itemDTO{ID: item.ID, Nonce: encoding.EncodeRawURL(item.Nonce), Ciphertext: encoding.EncodeRawURL(item.Ciphertext), Version: item.Version})
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"items": response, "envelope": encode(user.VaultEnvelope)})
+	writeJSON(w, http.StatusOK, map[string]any{"items": response, "envelope": encoding.EncodeRawURL(user.VaultEnvelope)})
 }
 
 func (h *Handler) put(w http.ResponseWriter, r *http.Request, user sqlite.User) {
@@ -93,16 +91,40 @@ func (h *Handler) put(w http.ResponseWriter, r *http.Request, user sqlite.User) 
 		return
 	}
 
-	// P2 fix: validate base64 decoding
-	nonce := decode(item.Nonce)
-	if len(nonce) == 0 {
+	// Validate base64 decoding with explicit error handling
+	nonce, err := encoding.DecodeRawURL(item.Nonce)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid nonce: must be valid base64")
 		return
 	}
 
-	ciphertext := decode(item.Ciphertext)
-	if len(ciphertext) == 0 {
+	ciphertext, err := encoding.DecodeRawURL(item.Ciphertext)
+	if err != nil {
 		writeError(w, http.StatusBadRequest, "invalid ciphertext: must be valid base64")
+		return
+	}
+
+	// Check ciphertext size
+	if len(ciphertext) > maxCiphertextSize {
+		writeError(w, http.StatusBadRequest, "ciphertext too large")
+		return
+	}
+
+	// Check vault size limit
+	items, err := h.repo.List(r.Context(), user.ID)
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "cannot check vault size")
+		return
+	}
+	isUpdate := false
+	for _, existing := range items {
+		if existing.ID == item.ID {
+			isUpdate = true
+			break
+		}
+	}
+	if len(items) >= maxVaultItems && !isUpdate {
+		writeError(w, http.StatusForbidden, "vault is full")
 		return
 	}
 
@@ -134,15 +156,7 @@ func cookie(r *http.Request, name string) string {
 	return value.Value
 }
 
-func encode(value []byte) string { return base64.RawURLEncoding.EncodeToString(value) }
-
-func decode(value string) []byte {
-	decoded, err := base64.RawURLEncoding.DecodeString(value)
-	if err != nil {
-		return nil
-	}
-	return decoded
-}
+// encode and decode functions removed - using encoding package instead
 
 func writeJSON(w http.ResponseWriter, status int, value any) {
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")

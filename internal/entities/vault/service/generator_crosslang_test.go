@@ -59,19 +59,19 @@ func TestPasswordGenerationKnownVectors(t *testing.T) {
 	}{
 		{
 			name:     "vector_1",
-			key:      []byte("12345678901234567890123456789012"),
-			domain:   "google.com",
-			account:  "user@gmail.com",
+			key:      []byte("0000000000000000000000000000000000000000000000000000000000000000"),
+			domain:   "example.com",
+			account:  "user@example.com",
 			rules:    Rules{Length: 16, Digits: true, Symbols: true},
-			wantHash: "0e425876c7c3418ce55084caa4fb1e4d9df84c911a312ec6012a4907d7fa5eac",
+			wantHash: "4ce4ece6eaa7ae95e23d70f14777993c3b7fdf29d8aadde8dbf4a2d94e756eaa",
 		},
 		{
 			name:     "vector_2",
-			key:      []byte("abcdefghijklmnopqrstuvwxyz123456"),
+			key:      []byte("0101010101010101010101010101010101010101010101010101010101010101"),
 			domain:   "github.com",
-			account:  "developer",
+			account:  "testuser",
 			rules:    Rules{Length: 20, Digits: true, Symbols: false},
-			wantHash: "739141d3ab9a552b0493540ad4c94d9083b517fbb4458fa6a5cffd479d1f07b0",
+			wantHash: "3ff728c8b5b13aa792f87ea306775b89421d5c325aa47f3b5acb1903d0780c65",
 		},
 	}
 

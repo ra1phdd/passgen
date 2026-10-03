@@ -24,6 +24,8 @@ Registration start accepts `token`, `username`, `message`, and `setup`. Registra
 
 Login start accepts `username` and `message`; login finish accepts `transaction` and `message`. A successful login returns `user`, `csrf_token`, and the encrypted vault `envelope`. When TOTP is enabled it first returns `requires_totp: true`, a short-lived `challenge`, and a pre-auth `csrf_token`; the browser sends that token in the `X-CSRF-Token` header when posting the challenge and code to `/api/auth/totp/verify`. TOTP verification returns the authenticated user, session CSRF token, and encrypted vault envelope.
 
+After login, the web client stores the local vault unlock material in IndexedDB with a 15-minute inactivity limit. A page reload can therefore reuse the active server session without asking for the master password or TOTP again. Logout, session failure, and idle expiry clear the local record; it does not replace server authentication.
+
 ## Authenticated user endpoints
 
 All mutating requests require the `X-CSRF-Token` header to match the `csrf` cookie and the configured public `Origin`.

@@ -16,11 +16,12 @@ import (
 	"github.com/ra1phdd/passgen/internal/entities/vault/repository/sqlite"
 )
 
+const maxSessionsPerUser = 10
+
 var (
 	ErrUnauthorized = errors.New("unauthorized")
 	ErrExpired      = errors.New("session or token expired")
 	ErrUnavailable  = errors.New("account unavailable")
-	ErrTOTPRequired = errors.New("administrator two-factor setup required")
 )
 
 // Config contains auth session policy.
@@ -221,9 +222,6 @@ func (s *Service) FinishLogin(ctx context.Context, transactionID string, ke3 []b
 	if err != nil || user.Status != "active" {
 		return "", SessionResult{}, false, ErrUnavailable
 	}
-	if requiresTOTPSetup(user) {
-		return "", SessionResult{}, false, ErrTOTPRequired
-	}
 	if user.TOTPEnabled {
 		challenge, err := NewToken()
 		if err != nil {
@@ -283,9 +281,6 @@ func (s *Service) scheduleLoginExpiry(id string, expiresAt time.Time) {
 	})
 }
 
-func requiresTOTPSetup(user sqlite.User) bool {
-	return user.Role == "admin" && !user.TOTPEnabled
-}
 
 // FinishTOTP verifies a pending login challenge and creates the session.
 func (s *Service) FinishTOTP(ctx context.Context, challenge, code string, verify func(context.Context, sqlite.User, string) bool) (SessionResult, error) {
@@ -312,6 +307,35 @@ func verifyForUser(ctx context.Context, store *sqlite.Repository, userID, code s
 }
 
 func (s *Service) createSession(ctx context.Context, user sqlite.User) (SessionResult, error) {
+	// Check existing session count and enforce limit
+	type sessionLister interface {
+		ListSessions(ctx context.Context) ([]sqlite.Session, error)
+	}
+
+	if lister, ok := any(s.store).(sessionLister); ok {
+		sessions, err := lister.ListSessions(ctx)
+		if err == nil {
+			userSessionCount := 0
+			var oldestSessionID string
+			oldestCreatedAt := time.Now()
+
+			for _, sess := range sessions {
+				if sess.UserID == user.ID {
+					userSessionCount++
+					if sess.CreatedAt.Before(oldestCreatedAt) {
+						oldestCreatedAt = sess.CreatedAt
+						oldestSessionID = sess.ID
+					}
+				}
+			}
+
+			// If at limit, revoke oldest session
+			if userSessionCount >= maxSessionsPerUser && oldestSessionID != "" {
+				_ = s.store.RevokeSession(ctx, oldestSessionID)
+			}
+		}
+	}
+
 	token, err := NewToken()
 	if err != nil {
 		return SessionResult{}, err
@@ -333,6 +357,9 @@ func (s *Service) ValidateRecord(record []byte) error {
 }
 
 // ValidateSession authenticates a raw cookie and enforces idle/absolute timeouts.
+// The idle timeout is reset on each request (via TouchSession), but the absolute
+// timeout is NOT extended. A session always expires after SessionAbsolute duration,
+// regardless of activity. This prevents indefinite session lifetime.
 func (s *Service) ValidateSession(ctx context.Context, rawToken string) (sqlite.User, sqlite.Session, error) {
 	session, err := s.store.FindSession(ctx, HashToken(rawToken))
 	if err != nil {

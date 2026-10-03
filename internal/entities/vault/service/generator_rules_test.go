@@ -81,7 +81,7 @@ func TestAllPasswordRuleCombinations(t *testing.T) {
 			}
 
 			// Проверка наличия символов
-			hasSymbol := strings.ContainsAny(password, symbolAlphabet)
+			hasSymbol := strings.ContainsAny(password, SymbolAlphabet)
 			if tt.rules.Symbols && !hasSymbol {
 				t.Errorf("password %q does not contain a symbol (symbols enabled)", password)
 			}

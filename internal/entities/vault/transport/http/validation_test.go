@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -157,5 +158,22 @@ func TestVaultAPIRejectsInvalidBase64(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+func TestVaultAPIAllowsUpdatingExistingItemAtLimit(t *testing.T) {
+	t.Parallel()
+	items := make([]sqlite.Item, maxVaultItems)
+	for i := range items {
+		items[i] = sqlite.Item{ID: "item-" + strconv.Itoa(i), Nonce: []byte("nonce"), Ciphertext: []byte("ciphertext"), Version: 1}
+	}
+	repo := &mockRepository{items: items}
+	handler := New(&mockAuthenticator{}, repo, "https://example.com")
+	user := sqlite.User{ID: "user-1", Username: "testuser", Role: "user", Status: "active", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: false}
+	req := httptest.NewRequestWithContext(context.Background(), http.MethodPut, "/api/vault/items/item-0", bytes.NewBufferString(`{"id":"item-0","nonce":"YWJj","ciphertext":"ZGVm","version":1}`))
+	rec := httptest.NewRecorder()
+	handler.put(rec, req, user)
+	if rec.Code != http.StatusNoContent {
+		t.Fatalf("status code = %d, want %d", rec.Code, http.StatusNoContent)
 	}
 }

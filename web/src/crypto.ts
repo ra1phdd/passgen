@@ -146,19 +146,61 @@ export async function createVaultEnvelope(
 export async function openVaultEnvelope(
   exportKey: Uint8Array,
   envelopeBase64: string
-): Promise<Uint8Array> {
-  const envelopeJson = new TextDecoder().decode(decodeBase64(envelopeBase64));
-  const envelope: VaultEnvelope = JSON.parse(envelopeJson);
+): Promise<{ vaultKey: Uint8Array; passwordKey: Uint8Array }> {
+  // Validate envelope base64
+  if (!envelopeBase64 || envelopeBase64.length > 10000) {
+    throw new Error('Invalid envelope: empty or too large');
+  }
 
+  let envelopeJson: string;
+  try {
+    envelopeJson = new TextDecoder().decode(decodeBase64(envelopeBase64));
+  } catch (e) {
+    throw new Error('Invalid envelope: not valid base64');
+  }
+
+  let envelope: VaultEnvelope;
+  try {
+    envelope = JSON.parse(envelopeJson);
+  } catch (e) {
+    throw new Error('Invalid envelope: not valid JSON');
+  }
+
+  // Validate envelope structure
   if (envelope.version !== 1 && envelope.version !== 2) {
     throw new Error('Unsupported vault envelope version');
+  }
+
+  if (!envelope.salt || !envelope.nonce || !envelope.ciphertext) {
+    throw new Error('Invalid envelope: missing required fields');
+  }
+
+  // Validate field lengths
+  if (envelope.salt.length > 1000 || envelope.nonce.length > 1000 || envelope.ciphertext.length > 1000) {
+    throw new Error('Invalid envelope: field too large');
   }
 
   const kdf = envelopeKDF(envelope);
   const salt = decodeBase64(envelope.salt);
   const derivedKey = await deriveVaultKey(exportKey, salt, kdf.iterations);
 
-  return decrypt(derivedKey, envelope.nonce, envelope.ciphertext, 'passgen-vault-envelope-v1');
+  const vaultKey = await decrypt(derivedKey, envelope.nonce, envelope.ciphertext, 'passgen-vault-envelope-v1');
+
+  // Derive password key using HKDF from vault key
+  const baseKey = await crypto.subtle.importKey('raw', vaultKey as unknown as BufferSource, 'HKDF', false, ['deriveBits']);
+  const passwordKeyBits = await crypto.subtle.deriveBits(
+    {
+      name: 'HKDF',
+      hash: 'SHA-256',
+      salt: new Uint8Array(0) as unknown as BufferSource,
+      info: new TextEncoder().encode('passgen-password-v1') as unknown as BufferSource
+    },
+    baseKey,
+    256
+  );
+  const passwordKey = new Uint8Array(passwordKeyBits);
+
+  return { vaultKey, passwordKey };
 }
 
 // Vault item payload structure
@@ -199,8 +241,16 @@ export async function decryptVaultItem(
   return JSON.parse(json);
 }
 
-// Memory cleanup
+// Memory cleanup - best effort to overwrite sensitive data
+// Note: JavaScript/TypeScript cannot guarantee memory is truly cleared
+// due to garbage collection and compiler optimizations
 export function clearSensitiveData(data: Uint8Array | ArrayBuffer): void {
   const view = data instanceof ArrayBuffer ? new Uint8Array(data) : data;
+  // Multiple passes to defeat some optimizations
   crypto.getRandomValues(view as Uint8Array<ArrayBuffer>);
+  view.fill(0);
+  crypto.getRandomValues(view as Uint8Array<ArrayBuffer>);
+  view.fill(0xFF);
+  crypto.getRandomValues(view as Uint8Array<ArrayBuffer>);
+  view.fill(0);
 }

@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { createVaultEnvelope, decodeBase64, openVaultEnvelope } from './crypto';
+import { clearSensitiveData, createVaultEnvelope, decodeBase64, openVaultEnvelope } from './crypto';
 
 describe('vault envelope', () => {
   it('stores versioned PBKDF2 parameters and opens the vault key', async () => {
@@ -10,6 +10,15 @@ describe('vault envelope', () => {
 
     expect(envelope.version).toBe(2);
     expect(envelope.kdf).toEqual({ name: 'PBKDF2', hash: 'SHA-256', iterations: 100000, key_length: 256 });
-    expect(await openVaultEnvelope(exportKey, encoded)).toEqual(vaultKey);
+    const { vaultKey: opened } = await openVaultEnvelope(exportKey, encoded);
+    expect(opened).toEqual(vaultKey);
+  });
+});
+
+describe('sensitive data cleanup', () => {
+  it('zeros the supplied buffer after overwriting it', () => {
+    const value = new Uint8Array([1, 2, 3, 4]);
+    clearSensitiveData(value);
+    expect(value).toEqual(new Uint8Array(4));
   });
 });

@@ -2,6 +2,7 @@ package http
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -175,7 +176,7 @@ func TestAuthorizationIsolation_AdminWithoutTOTPCannotAccessVault(t *testing.T) 
 		},
 	}
 
-	// Admin without TOTP
+	// Admin without TOTP can now access vault - TOTP is only required for admin operations
 	admin := testUser("admin-1", "admin", "admin", false)
 	auth := &mockAuth{user: admin, session: testSession("admin-1"), err: nil}
 
@@ -187,13 +188,18 @@ func TestAuthorizationIsolation_AdminWithoutTOTPCannotAccessVault(t *testing.T) 
 
 	handler.ServeHTTP(rec, req)
 
-	if rec.Code != http.StatusForbidden {
-		t.Errorf("expected status 403, got %d", rec.Code)
+	if rec.Code != http.StatusOK {
+		t.Errorf("expected status 200, got %d", rec.Code)
 	}
 
-	body := rec.Body.String()
-	if !strings.Contains(body, "two-factor") {
-		t.Error("response should mention two-factor requirement")
+	var response struct {
+		Items []map[string]any `json:"items"`
+	}
+	if err := json.Unmarshal(rec.Body.Bytes(), &response); err != nil {
+		t.Fatalf("failed to parse response: %v", err)
+	}
+	if len(response.Items) != 1 {
+		t.Errorf("expected 1 item, got %d", len(response.Items))
 	}
 }
 

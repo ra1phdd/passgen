@@ -25,8 +25,9 @@ dist/
 node_modules/
 
 .superpowers/
+.claude/
 
-deploy/.env
 deploy/nginx/certs/*.pem
 deploy/data/
-.claude/
+
+passgen.db*

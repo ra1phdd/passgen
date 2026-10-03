@@ -138,6 +138,24 @@ func TestMiddlewareAcceptsMatchingPreAuthCSRFForTOTPVerify(t *testing.T) {
 	}
 }
 
+func TestMiddlewareRequiresSameOriginForPublicMutations(t *testing.T) {
+	t.Parallel()
+	handler := &Handler{auth: nil, store: nil, totp: nil, audit: nil, cfg: Config{PublicOrigin: "https://passgen.example", SessionIdle: 0, SessionAbsolute: 0, InviteTTL: 0, CookieSecure: false, TLSEnabled: false}, mux: http.NewServeMux()}
+	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "https://passgen.example/api/auth/login/start", nil)
+	response := httptest.NewRecorder()
+	handler.Middleware(next).ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("missing Origin status = %d, want %d", response.Code, http.StatusForbidden)
+	}
+	request.Header.Set("Origin", "https://attacker.example")
+	response = httptest.NewRecorder()
+	handler.Middleware(next).ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("wrong Origin status = %d, want %d", response.Code, http.StatusForbidden)
+	}
+}
+
 func TestLoginFinishIssuesPreAuthCSRFTokenForTOTPChallenge(t *testing.T) {
 	t.Parallel()
 	handler := New(loginFinishAuthMock{}, nil, nil, noopAuditMock{}, Config{PublicOrigin: "https://passgen.example", SessionIdle: time.Minute, SessionAbsolute: time.Hour, InviteTTL: time.Hour, CookieSecure: false, TLSEnabled: false})
@@ -158,6 +176,26 @@ func TestLoginFinishIssuesPreAuthCSRFTokenForTOTPChallenge(t *testing.T) {
 	}
 	if payload["csrf_token"] == nil || payload["csrf_token"] == "" {
 		t.Fatalf("response = %#v, want csrf_token", payload)
+	}
+}
+
+func TestRegisterFinishMarksBootstrapAdminAsRequiringTOTP(t *testing.T) {
+	t.Parallel()
+	handler := New(loginFinishAuthMock{}, nil, nil, noopAuditMock{}, Config{PublicOrigin: "https://passgen.example", SessionIdle: time.Minute, SessionAbsolute: time.Hour, InviteTTL: time.Hour, CookieSecure: false, TLSEnabled: false})
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "https://passgen.example/api/auth/register/finish", strings.NewReader(`{"transaction":"tx","token":"token","record":"cmVjb3Jk","envelope":"ZW52ZWxvcGU","setup":true}`))
+	response := httptest.NewRecorder()
+
+	handler.registerFinish(response, request)
+
+	if response.Code != http.StatusCreated {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusCreated)
+	}
+	var payload map[string]any
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode response: %v", err)
+	}
+	if payload["requires_totp_setup"] != true {
+		t.Fatalf("response = %#v, want requires_totp_setup=true", payload)
 	}
 }
 

@@ -5,12 +5,12 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
-	"errors"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/ra1phdd/passgen/internal/core/encoding"
 	"github.com/ra1phdd/passgen/internal/core/security"
 	"github.com/ra1phdd/passgen/internal/entities/auth/service"
 	"github.com/ra1phdd/passgen/internal/entities/vault/repository/sqlite"
@@ -132,9 +132,12 @@ func (h *Handler) Middleware(next http.Handler) http.Handler {
 				validCSRF = validCSRF && err == nil && service.ValidateCSRF(session, csrf)
 			}
 			if r.Header.Get("Origin") != h.cfg.PublicOrigin || !validCSRF {
-				writeError(w, http.StatusForbidden, "request rejected")
+				writeError(w, http.StatusForbidden, "request rejected heh")
 				return
 			}
+		} else if publicMutation && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("Origin") != h.cfg.PublicOrigin {
+			writeError(w, http.StatusForbidden, "request rejected")
+			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
 		next.ServeHTTP(w, r)
@@ -166,12 +169,17 @@ func (h *Handler) registerStart(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	transaction, response, err := h.auth.StartRegistration(r.Context(), req.Token, req.Username, decode(req.Message), req.Setup)
+	message, err := encoding.DecodeRawURL(req.Message)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request: message must be valid base64")
+		return
+	}
+	transaction, response, err := h.auth.StartRegistration(r.Context(), req.Token, req.Username, message, req.Setup)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, "cannot start registration")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"transaction": transaction, "message": encode(response)})
+	writeJSON(w, http.StatusOK, map[string]string{"transaction": transaction, "message": encoding.EncodeRawURL(response)})
 }
 
 type registerFinishRequest struct {
@@ -187,7 +195,17 @@ func (h *Handler) registerFinish(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	session, err := h.auth.CompleteRegistration(r.Context(), req.Transaction, req.Token, decode(req.Record), decode(req.Envelope), req.Setup)
+	record, err := encoding.DecodeRawURL(req.Record)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request: record must be valid base64")
+		return
+	}
+	envelope, err := encoding.DecodeRawURL(req.Envelope)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request: envelope must be valid base64")
+		return
+	}
+	session, err := h.auth.CompleteRegistration(r.Context(), req.Transaction, req.Token, record, envelope, req.Setup)
 	if err != nil {
 		h.audit.Log(r.Context(), "", "registration_complete", "failed")
 		writeError(w, http.StatusBadRequest, "cannot complete registration")
@@ -198,7 +216,7 @@ func (h *Handler) registerFinish(w http.ResponseWriter, r *http.Request) {
 		h.audit.Log(r.Context(), session.User.ID, "admin_setup", "success")
 	}
 	h.setSession(w, session)
-	writeJSON(w, http.StatusCreated, map[string]any{"user": publicUser(session.User), "csrf_token": session.CSRFToken})
+	writeJSON(w, http.StatusCreated, map[string]any{"user": publicUser(session.User), "csrf_token": session.CSRFToken, "requires_totp_setup": req.Setup})
 }
 
 type loginStartRequest struct {
@@ -211,12 +229,17 @@ func (h *Handler) loginStart(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	transaction, response, err := h.auth.StartLogin(r.Context(), req.Username, decode(req.Message))
+	message, err := encoding.DecodeRawURL(req.Message)
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, "username or password is incorrect")
+		writeError(w, http.StatusBadRequest, "invalid request: message must be valid base64")
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]string{"transaction": transaction, "message": encode(response)})
+	transaction, response, err := h.auth.StartLogin(r.Context(), req.Username, message)
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "Неверный логин или пароль")
+		return
+	}
+	writeJSON(w, http.StatusOK, map[string]string{"transaction": transaction, "message": encoding.EncodeRawURL(response)})
 }
 
 type loginFinishRequest struct {
@@ -229,14 +252,15 @@ func (h *Handler) loginFinish(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	challenge, session, needsTOTP, err := h.auth.FinishLogin(r.Context(), req.Transaction, decode(req.Message))
+	message, err := encoding.DecodeRawURL(req.Message)
+	if err != nil {
+		writeError(w, http.StatusBadRequest, "invalid request: message must be valid base64")
+		return
+	}
+	challenge, session, needsTOTP, err := h.auth.FinishLogin(r.Context(), req.Transaction, message)
 	if err != nil {
 		h.audit.Log(r.Context(), "", "login", "failed")
-		if errors.Is(err, service.ErrTOTPRequired) {
-			writeError(w, http.StatusForbidden, "administrator two-factor setup required")
-			return
-		}
-		writeError(w, http.StatusUnauthorized, "username or password is incorrect")
+		writeError(w, http.StatusUnauthorized, "Неверный логин или пароль")
 		return
 	}
 	if needsTOTP {
@@ -251,7 +275,7 @@ func (h *Handler) loginFinish(w http.ResponseWriter, r *http.Request) {
 	}
 	h.audit.Log(r.Context(), session.User.ID, "login", "success")
 	h.setSession(w, session)
-	writeJSON(w, http.StatusOK, map[string]any{"user": publicUser(session.User), "csrf_token": session.CSRFToken, "envelope": encode(session.User.VaultEnvelope)})
+	writeJSON(w, http.StatusOK, map[string]any{"user": publicUser(session.User), "csrf_token": session.CSRFToken, "envelope": encoding.EncodeRawURL(session.User.VaultEnvelope)})
 }
 
 func (h *Handler) totpVerify(w http.ResponseWriter, r *http.Request) {
@@ -272,13 +296,13 @@ func (h *Handler) totpVerify(w http.ResponseWriter, r *http.Request) {
 	})
 	if err != nil {
 		h.audit.Log(r.Context(), "", "totp_verify", "failed")
-		writeError(w, http.StatusUnauthorized, "code is incorrect")
+		writeError(w, http.StatusUnauthorized, "Код введён неверно")
 		return
 	}
 	h.audit.Log(r.Context(), session.User.ID, "totp_verify", "success")
 	h.audit.Log(r.Context(), session.User.ID, "login", "success")
 	h.setSession(w, session)
-	writeJSON(w, http.StatusOK, map[string]any{"user": publicUser(session.User), "csrf_token": session.CSRFToken, "envelope": encode(session.User.VaultEnvelope)})
+	writeJSON(w, http.StatusOK, map[string]any{"user": publicUser(session.User), "csrf_token": session.CSRFToken, "envelope": encoding.EncodeRawURL(session.User.VaultEnvelope)})
 }
 
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
@@ -309,6 +333,13 @@ func (h *Handler) totpSetup(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
+
+	// Prevent re-setup if TOTP already enabled
+	if user.TOTPEnabled {
+		writeError(w, http.StatusBadRequest, "two-factor authentication is already enabled")
+		return
+	}
+
 	secret, uri, err := h.totp.Generate(user.Username)
 	if err != nil {
 		writeError(w, http.StatusInternalServerError, "cannot create two-factor setup")
@@ -368,7 +399,7 @@ func (h *Handler) totpConfirm(w http.ResponseWriter, r *http.Request) {
 	secret, err := h.totp.Open(current.TOTPSecret, user.ID)
 	if err != nil || !h.totp.Verify(secret, req.Code) {
 		h.audit.Log(r.Context(), user.ID, "totp_enable", "failed")
-		writeError(w, http.StatusBadRequest, "code is incorrect")
+		writeError(w, http.StatusBadRequest, "Код введён неверно")
 		return
 	}
 	if err := h.store.SetTOTP(r.Context(), user.ID, current.TOTPSecret, true); err != nil {
@@ -594,7 +625,7 @@ func randomCSRFToken() (string, error) {
 	if _, err := rand.Read(token); err != nil {
 		return "", err
 	}
-	return encode(token), nil
+	return encoding.EncodeRawURL(token), nil
 }
 
 func (h *Handler) clearCookies(w http.ResponseWriter) {
@@ -641,15 +672,7 @@ func writeError(w http.ResponseWriter, status int, message string) {
 	writeJSON(w, status, map[string]string{"error": message})
 }
 
-func encode(value []byte) string { return base64.RawURLEncoding.EncodeToString(value) }
-
-func decode(value string) []byte {
-	decoded, err := base64.RawURLEncoding.DecodeString(value)
-	if err != nil {
-		return nil
-	}
-	return decoded
-}
+// encode and decode functions removed - using encoding package instead
 
 func cookieValue(r *http.Request, name string) string {
 	cookie, err := r.Cookie(name)
