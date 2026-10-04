@@ -1,0 +1,126 @@
+/* Smooth Animations for Enhanced UX */
+
+/* Fade in animation for content */
+@keyframes fade-in {
+  from {
+    opacity: 0;
+  }
+  to {
+    opacity: 1;
+  }
+}
+
+/* Slide up animation for modals */
+@keyframes slide-up {
+  from {
+    opacity: 0;
+    transform: translateY(1rem);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0);
+  }
+}
+
+/* Scale in animation for buttons and interactive elements */
+@keyframes scale-in {
+  from {
+    opacity: 0;
+    transform: scale(0.95);
+  }
+  to {
+    opacity: 1;
+    transform: scale(1);
+  }
+}
+
+/* Apply animations to elements */
+.modal {
+  animation: slide-up var(--duration-base) var(--ease);
+}
+
+.overlay {
+  animation: fade-in var(--duration-fast) var(--ease);
+}
+
+.item-row {
+  animation: fade-in var(--duration-fast) var(--ease);
+}
+
+.detail-panel {
+  animation: fade-in var(--duration-base) var(--ease);
+}
+
+.auth-card {
+  animation: slide-up var(--duration-base) var(--ease);
+}
+
+/* Smooth transitions for interactive states */
+.primary,
+.secondary,
+.ghost,
+.icon-button,
+.text-button {
+  transition: all var(--duration-fast) var(--ease);
+}
+
+/* Smooth color transitions */
+input,
+select,
+textarea {
+  transition: border-color var(--duration-fast) var(--ease),
+              background var(--duration-fast) var(--ease);
+}
+
+/* Smooth hover effects */
+.item-row,
+.admin-row {
+  transition: background var(--duration-fast) var(--ease),
+              border-color var(--duration-fast) var(--ease),
+              transform var(--duration-fast) var(--ease);
+
+  &:hover {
+    transform: translateX(2px);
+  }
+}
+
+/* Smooth appearance for toasts */
+.toast {
+  animation: toast-slide-in var(--duration-base) var(--ease);
+}
+
+/* Smooth state changes for switches */
+.switch {
+  transition: background var(--duration-fast) var(--ease),
+              border-color var(--duration-fast) var(--ease);
+
+  &::after {
+    transition: transform var(--duration-fast) var(--ease),
+                background var(--duration-fast) var(--ease);
+  }
+}
+
+/* Smooth expand/collapse for advanced sections */
+.create-rules,
+.detail-foot {
+  animation: fade-in var(--duration-base) var(--ease);
+}
+
+/* Smooth focus indicators */
+*:focus-visible {
+  transition: outline-offset var(--duration-fast) var(--ease);
+}
+
+/* Loading state pulse animation */
+@keyframes pulse {
+  0%, 100% {
+    opacity: 1;
+  }
+  50% {
+    opacity: 0.5;
+  }
+}
+
+button:disabled {
+  animation: pulse 1.5s ease-in-out infinite;
+}

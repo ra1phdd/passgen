@@ -1,0 +1,85 @@
+/* Authentication Screens Styles */
+
+.auth-shell {
+  min-height: 100vh;
+  display: grid;
+  place-items: center;
+  padding: var(--space-6);
+}
+
+.auth-card {
+  width: min(100%, 26rem);
+  padding: var(--space-10);
+  border: var(--border-width-emphasis) solid var(--color-border);
+  border-radius: var(--radius-md);
+  background: var(--color-surface);
+
+  h1 {
+    margin: var(--space-4) 0 var(--space-3) 0;
+    color: var(--color-text);
+  }
+
+  > p {
+    font-size: var(--text-sm);
+    color: var(--color-text-secondary);
+    margin-bottom: var(--space-6);
+  }
+
+  > .text-button {
+    margin-top: var(--space-4);
+  }
+}
+
+/* Brand in auth card */
+.auth-card .brand {
+  display: flex;
+  align-items: center;
+  gap: var(--space-3);
+  font-size: var(--text-sm);
+  font-weight: var(--font-semibold);
+  letter-spacing: 0.02em;
+  text-transform: uppercase;
+  margin-bottom: var(--space-2);
+}
+
+.brand-mark {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 1.25rem;
+  height: 1.25rem;
+  border: var(--border-width-emphasis) solid var(--color-accent);
+  border-radius: var(--radius-sm);
+  color: var(--color-accent);
+  background: url('../../../assets/passgen-mark.svg') center / contain no-repeat;
+  font-size: 0;
+  flex: 0 0 1.5rem;
+  width: 1.5rem;
+  height: 1.5rem;
+}
+
+/* Password Strength Meter */
+.password-meter {
+  display: block;
+  height: 2px;
+  border-radius: 0;
+  background: var(--color-surface-elevated);
+  overflow: hidden;
+  margin-top: var(--space-2);
+
+  span {
+    display: block;
+    height: 100%;
+    background: var(--color-accent);
+    border-radius: 0;
+    transition: width var(--duration-base) var(--ease);
+    box-shadow: 0 0 8px var(--color-accent);
+  }
+}
+
+/* Responsive */
+@media (max-width: 480px) {
+  .auth-card {
+    padding: var(--space-6) var(--space-5);
+  }
+}

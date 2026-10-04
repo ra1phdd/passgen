@@ -21,7 +21,8 @@
 - Отдельные правила домена: длина, цифры и спецсимволы.
 - Поиск и сортировка связок на клиенте.
 - Блокировка и удаление пользователей, одноразовые приглашения, изоляция администраторов от чужих vault.
-- PWA с кэшем оболочки без кэширования API и данных vault.
+- PWA с service worker, кэшированием и offline поддержкой.
+- Современный React frontend с TypeScript, Vite и SCSS.
 - Два Go-сервера: API и frontend-сервер, проксирующий `/api/` в API.
 - Прямой TLS или работа за доверенным reverse proxy; готовая конфигурация Nginx находится в `deploy/`.
 
@@ -69,10 +70,29 @@ go run ./cmd/main
 
 ### Docker образы
 
-Скачайте последний образ:
+Доступны два Docker образа:
 
+**Стандартный образ (корневой путь `/`):**
 ```bash
 docker pull ghcr.io/ra1phdd/passgen:latest
+docker run -d -p 8080:8080 \
+  -e PASSGEN_PUBLIC_ORIGIN=https://your-domain.com \
+  -e PASSGEN_OPAQUE_SERVER_MATERIAL=your-opaque-key \
+  -e PASSGEN_TOTP_ENCRYPTION_KEY=your-totp-key \
+  -v ./data:/app/data \
+  ghcr.io/ra1phdd/passgen:latest
+```
+
+**Subpath образ (настроен для `/passgen`):**
+```bash
+docker pull ghcr.io/ra1phdd/passgen-subpath:latest
+docker run -d -p 8080:8080 \
+  -e PASSGEN_PUBLIC_ORIGIN=https://your-domain.com/passgen \
+  -e PASSGEN_BASE_PATH=/passgen \
+  -e PASSGEN_OPAQUE_SERVER_MATERIAL=your-opaque-key \
+  -e PASSGEN_TOTP_ENCRYPTION_KEY=your-totp-key \
+  -v ./data:/app/data \
+  ghcr.io/ra1phdd/passgen-subpath:latest
 ```
 
 Или используйте production Docker Compose стек из директории `deploy/`.
@@ -100,14 +120,35 @@ go build -o passgen ./cmd/main
 ## Документация
 
 Полная документация:
-- [Конфигурация](docs/ru/CONFIGURATION.md)
-- [Развёртывание](docs/ru/DEPLOYMENT.md)
-- [Архитектура](docs/ru/ARCHITECTURE.md)
-- [Справочник API](docs/ru/API.md)
-- [Безопасность и модель угроз](docs/ru/SECURITY.md)
-- [Руководство разработчика](docs/ru/DEVELOPMENT.md)
-- [Эксплуатация](docs/ru/OPERATIONS.md)
-- [Конфигурация Base Path](docs/ru/BASE_PATH.md)
+- [Конфигурация](docs/ru/CONFIGURATION.md) — Переменные окружения и конфигурация
+- [Развёртывание](docs/ru/DEPLOYMENT.md) — Production развёртывание с Docker и Nginx
+- [Архитектура](docs/ru/ARCHITECTURE.md) — Дизайн системы и обзор компонентов
+- [Справочник API](docs/ru/API.md) — HTTP API эндпоинты и форматы запросов/ответов
+- [Безопасность и модель угроз](docs/ru/SECURITY.md) — Криптографические примитивы и границы безопасности
+- [Руководство разработчика](docs/ru/DEVELOPMENT.md) — Локальная разработка и тестирование
+- [Эксплуатация](docs/ru/OPERATIONS.md) — Резервное копирование, восстановление и обслуживание
+- [Конфигурация Base Path](docs/ru/BASE_PATH.md) — Развёртывание по субпути типа `/passgen`
+
+## Технологический стек
+
+**Backend:**
+- Go 1.27.1+ со стандартными HTTP серверами
+- SQLite с modernc.org/sqlite (чистый Go драйвер)
+- Протокол OPAQUE через bytemare/opaque
+- TOTP через pquerna/otp
+
+**Frontend:**
+- React 19 с TypeScript
+- Vite 6 для сборки
+- React Router 7 для роутинга
+- SCSS для стилей с CSS custom properties
+- Lucide React для иконок
+- Vitest для тестирования
+
+**Безопасность:**
+- WebCrypto API для AES-GCM шифрования и HMAC-SHA-256
+- Service Worker для PWA и offline поддержки
+- CSP заголовки и безопасная конфигурация cookie
 
 ## Участие в разработке
 

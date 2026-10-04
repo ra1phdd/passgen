@@ -21,7 +21,8 @@
 - Per-domain rules for length, digits, and special characters.
 - Client-side sorting and search by domain/account.
 - User blocking, deletion, one-time invitations, and administrator isolation from user vaults.
-- PWA shell caching without caching API responses or vault data.
+- PWA with service worker caching and offline support.
+- Modern React frontend with TypeScript, Vite, and SCSS.
 - Two Go HTTP servers: an API server and a frontend server that proxies `/api/` to the API.
 - Direct TLS or operation behind a trusted reverse proxy such as the included Nginx configuration.
 
@@ -86,10 +87,29 @@ Precompiled binaries are not yet available. Follow the building from source inst
 
 ### Docker images
 
-Pull the latest image:
+Two Docker images are available:
 
+**Standard image (root path `/`):**
 ```bash
 docker pull ghcr.io/ra1phdd/passgen:latest
+docker run -d -p 8080:8080 \
+  -e PASSGEN_PUBLIC_ORIGIN=https://your-domain.com \
+  -e PASSGEN_OPAQUE_SERVER_MATERIAL=your-opaque-key \
+  -e PASSGEN_TOTP_ENCRYPTION_KEY=your-totp-key \
+  -v ./data:/app/data \
+  ghcr.io/ra1phdd/passgen:latest
+```
+
+**Subpath image (configured for `/passgen`):**
+```bash
+docker pull ghcr.io/ra1phdd/passgen-subpath:latest
+docker run -d -p 8080:8080 \
+  -e PASSGEN_PUBLIC_ORIGIN=https://your-domain.com/passgen \
+  -e PASSGEN_BASE_PATH=/passgen \
+  -e PASSGEN_OPAQUE_SERVER_MATERIAL=your-opaque-key \
+  -e PASSGEN_TOTP_ENCRYPTION_KEY=your-totp-key \
+  -v ./data:/app/data \
+  ghcr.io/ra1phdd/passgen-subpath:latest
 ```
 
 Or use the production Docker Compose stack in `deploy/`.
@@ -117,14 +137,35 @@ go build -o passgen ./cmd/main
 ## Documentation
 
 Full documentation:
-- [Configuration](docs/en/CONFIGURATION.md)
-- [Deployment](docs/en/DEPLOYMENT.md)
-- [Architecture](docs/en/ARCHITECTURE.md)
-- [API Reference](docs/en/API.md)
-- [Security & Threat Model](docs/en/SECURITY.md)
-- [Development Guide](docs/en/DEVELOPMENT.md)
-- [Operations](docs/en/OPERATIONS.md)
-- [Base Path Configuration](docs/en/BASE_PATH.md)
+- [Configuration](docs/en/CONFIGURATION.md) — Environment variables and runtime configuration
+- [Deployment](docs/en/DEPLOYMENT.md) — Production deployment with Docker and Nginx
+- [Architecture](docs/en/ARCHITECTURE.md) — System design and component overview
+- [API Reference](docs/en/API.md) — HTTP API endpoints and request/response formats
+- [Security & Threat Model](docs/en/SECURITY.md) — Cryptographic primitives and security boundaries
+- [Development Guide](docs/en/DEVELOPMENT.md) — Local development setup and testing
+- [Operations](docs/en/OPERATIONS.md) — Backup, restore, and maintenance procedures
+- [Base Path Configuration](docs/en/BASE_PATH.md) — Deploying under a subpath like `/passgen`
+
+## Technology Stack
+
+**Backend:**
+- Go 1.27.1+ with standard library HTTP servers
+- SQLite with modernc.org/sqlite (pure Go driver)
+- OPAQUE protocol via bytemare/opaque
+- TOTP via pquerna/otp
+
+**Frontend:**
+- React 19 with TypeScript
+- Vite 6 for build tooling
+- React Router 7 for routing
+- SCSS for styling with CSS custom properties
+- Lucide React for icons
+- Vitest for testing
+
+**Security:**
+- WebCrypto API for AES-GCM encryption and HMAC-SHA-256
+- Service Worker for PWA and offline support
+- CSP headers and secure cookie configuration
 
 ## Contributing
 

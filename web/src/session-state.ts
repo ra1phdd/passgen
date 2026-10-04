@@ -54,7 +54,7 @@ export async function loadPersistedUnlock(userId: string, now = Date.now()): Pro
       await clearPersistedUnlock();
       return null;
     }
-    return value;
+    return value || null;
   } catch {
     return null;
   }

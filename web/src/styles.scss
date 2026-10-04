@@ -1,0 +1,13 @@
+// Main SCSS entry point - imports all feature styles
+@use './shared/styles/index.scss';
+@use './shared/styles/toast.scss';
+@use './shared/styles/animations.scss';
+@use './shared/styles/loading.scss';
+@use './shared/styles/enhancements.scss';
+@use './shared/styles/micro-interactions.scss';
+@use './features/auth/styles/auth.scss';
+@use './features/vault/styles/vault.scss';
+@use './features/vault/styles/detail.scss';
+@use './features/vault/styles/secret.scss';
+@use './features/totp/styles/totp.scss';
+@use './features/admin/styles/admin.scss';

@@ -7,6 +7,6 @@ describe('humanizeError', () => {
   })
 
   it('translates an invalid TOTP code', () => {
-    expect(humanizeError(new Error('code is incorrect'))).toBe('Код введён неверно')
+    expect(humanizeError(new Error('code is incorrect'))).toBe('Неверный код. Проверьте код в приложении.')
   })
 })

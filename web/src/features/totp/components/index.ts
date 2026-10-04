@@ -1,0 +1,1 @@
+export { TotpSetupModal } from './TotpSetupModal'

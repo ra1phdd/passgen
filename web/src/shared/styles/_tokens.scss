@@ -1,0 +1,106 @@
+/* Passgen Design Tokens — Vault Edition
+   Cryptographic precision meets industrial security */
+
+:root {
+  /* Typography Scale — Monospace for everything */
+  --text-2xs: 0.625rem;     /* 10px — Metadata */
+  --text-xs: 0.6875rem;     /* 11px — Labels */
+  --text-sm: 0.75rem;       /* 12px — Body */
+  --text-base: 0.8125rem;   /* 13px — Base body */
+  --text-md: 0.875rem;      /* 14px — Emphasized */
+  --text-lg: 1rem;          /* 16px — H3 */
+  --text-xl: 1.25rem;       /* 20px — H2 */
+  --text-2xl: 1.5rem;       /* 24px — H1 */
+
+  /* Line Heights — Monospace standard */
+  --leading-tight: 1.4;
+  --leading-normal: 1.5;
+  --leading-relaxed: 1.6;
+
+  /* Font Weights */
+  --font-normal: 400;
+  --font-medium: 500;
+  --font-semibold: 600;
+
+  /* Spacing Scale — 4px base */
+  --space-1: 0.25rem;   /* 4px */
+  --space-2: 0.5rem;    /* 8px */
+  --space-3: 0.75rem;   /* 12px */
+  --space-4: 1rem;      /* 16px */
+  --space-5: 1.25rem;   /* 20px */
+  --space-6: 1.5rem;    /* 24px */
+  --space-8: 2rem;      /* 32px */
+  --space-10: 2.5rem;   /* 40px */
+  --space-12: 3rem;     /* 48px */
+  --space-16: 4rem;     /* 64px */
+  --space-20: 5rem;     /* 80px */
+
+  /* Radius Scale — Sharp edges only */
+  --radius-none: 0;
+  --radius-sm: 2px;
+  --radius-md: 4px;
+  --radius-pill: 100px;
+
+  /* Vault Color Palette */
+  --vault-obsidian: #0a0e14;
+  --vault-steel: #1c2128;
+  --vault-iron: #2d333b;
+  --vault-carbon: #373e47;
+
+  --vault-silver: #c9d1d9;
+  --vault-ash: #8b949e;
+  --vault-smoke: #6e7681;
+
+  --vault-amber: #ff9500;
+  --vault-amber-glow: #ffb340;
+  --vault-amber-dim: rgba(255, 149, 0, 0.15);
+  --vault-amber-subtle: rgba(255, 149, 0, 0.08);
+
+  --vault-red-alert: #f85149;
+  --vault-red-dim: rgba(248, 81, 73, 0.15);
+
+  /* Semantic Mappings */
+  --color-bg: var(--vault-obsidian);
+  --color-surface: var(--vault-steel);
+  --color-surface-elevated: var(--vault-iron);
+  --color-surface-hover: var(--vault-carbon);
+
+  --color-border: var(--vault-smoke);
+  --color-border-subtle: var(--vault-iron);
+  --color-border-emphasis: var(--vault-amber);
+
+  --color-text: var(--vault-silver);
+  --color-text-secondary: var(--vault-ash);
+  --color-text-tertiary: var(--vault-smoke);
+
+  --color-accent: var(--vault-amber);
+  --color-accent-emphasis: var(--vault-amber-glow);
+  --color-accent-dim: var(--vault-amber-dim);
+  --color-accent-subtle: var(--vault-amber-subtle);
+
+  --color-danger: var(--vault-red-alert);
+  --color-danger-dim: var(--vault-red-dim);
+
+  /* Borders */
+  --border-width: 1px;
+  --border-width-emphasis: 2px;
+
+  /* Component Heights */
+  --height-input: 2.25rem;      /* 36px */
+  --height-button: 2.25rem;     /* 36px */
+  --height-button-sm: 1.75rem;  /* 28px */
+  --height-topbar: 3rem;        /* 48px */
+
+  /* Z-index Scale */
+  --z-base: 0;
+  --z-dropdown: 10;
+  --z-sticky: 20;
+  --z-overlay: 30;
+  --z-modal: 40;
+
+  /* Animation — Minimal */
+  --duration-instant: 100ms;
+  --duration-fast: 150ms;
+  --duration-base: 200ms;
+  --ease: cubic-bezier(0.4, 0, 0.2, 1);
+}
