@@ -6,7 +6,7 @@
 
 # HTTP API
 
-The public API is served by the backend listener and is normally reached through the frontend origin. JSON request bodies reject unknown fields. API errors have the form `{"error":"public message"}`. Authentication uses cookies set by login or registration.
+The public API is served by the backend listener and is normally reached through the frontend origin. JSON request bodies reject unknown fields. Every JSON error response includes a safe `error` message and a stable `code`, for example `{"error":"CSRF token is missing or invalid; reload the page and sign in again","code":"csrf_invalid"}`. Origin/CSRF failures use `origin_mismatch` or `csrf_invalid`; rate limiting uses `rate_limit_exceeded`; unknown routes use `route_not_found`; other codes are derived from the static public error message. Internal exception text and secrets are never returned. Authentication uses cookies set by login or registration.
 
 ## Public endpoints
 
@@ -24,7 +24,7 @@ Registration start accepts `token`, `username`, `message`, and `setup`. Registra
 
 Login start accepts `username` and `message`; login finish accepts `transaction` and `message`. A successful login returns `user`, `csrf_token`, and the encrypted vault `envelope`. When TOTP is enabled it first returns `requires_totp: true`, a short-lived `challenge`, and a pre-auth `csrf_token`; the browser sends that token in the `X-CSRF-Token` header when posting the challenge and code to `/api/auth/totp/verify`. TOTP verification returns the authenticated user, session CSRF token, and encrypted vault envelope.
 
-After login, the web client stores the local vault unlock material in IndexedDB with a 15-minute inactivity limit. A page reload can therefore reuse the active server session without asking for the master password or TOTP again. Logout, session failure, and idle expiry clear the local record; it does not replace server authentication.
+The web client keeps vault unlock material in memory. After a reload, an active server session can identify the account, but the vault is locked until the master password and, when enabled, a TOTP or backup code are provided again.
 
 ## Authenticated user endpoints
 
@@ -50,11 +50,11 @@ Administrator endpoints require an active administrator session with TOTP enable
 | --- | --- | --- |
 | `GET` | `/api/admin/users` | List user IDs, usernames, roles, status, and TOTP state. |
 | `POST` | `/api/admin/invitations` | Create one random, expiring invitation token. The clear token is returned once. |
-| `GET` | `/api/admin/invitations` | List invitation metadata without token hashes. |
+| `GET` | `/api/admin/invitations` | List invitation metadata, including `used`, without token hashes. |
 | `DELETE` | `/api/admin/invitations/{id}` | Revoke an unused invitation. |
-| `GET` | `/api/admin/sessions` | List active session metadata without token or CSRF hashes. |
+| `GET` | `/api/admin/sessions` | List active sessions with `username` and a `current` flag, without token or CSRF hashes. |
 | `DELETE` | `/api/admin/sessions/{id}` | Revoke one active session. |
-| `POST` | `/api/admin/users/{id}/block?value=true` | Block or unblock a user. |
+| `POST` | `/api/admin/users/{id}/block?value=true` | Block or unblock another user. An administrator cannot block their own account. |
 | `DELETE` | `/api/admin/users/{id}` | Cascade-delete a user and owned records. The active administrator cannot delete itself. |
 
 ## Browser contract

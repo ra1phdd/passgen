@@ -1,7 +1,7 @@
-import { useState, useEffect, useMemo, useCallback } from 'react'
+import { useState, useEffect, useMemo, useCallback, useRef } from 'react'
 import { vaultAPI } from '../../../core/api'
 import { encryptVaultItem, decryptVaultItem } from '../../../core/crypto'
-import { generatePassword, normalizeAccount, normalizeDomain, validateRules, type PasswordRules } from '../../../generator'
+import { normalizeAccount, normalizeDomain, validateRules, type PasswordRules } from '../../../generator'
 import { filterAndSortItems } from '../../../core/storage/session-state'
 import { humanizeError } from '../../../utils/errors'
 
@@ -23,54 +23,64 @@ export function useVault(
   const [items, setItems] = useState<VaultItem[]>([])
   const [selected, setSelected] = useState<VaultItem | null>(null)
   const [query, setQuery] = useState('')
-  const [loading, setLoading] = useState(false)
+  const [loading, setLoading] = useState(true)
+  const loadInProgress = useRef(true)
+  const loadGeneration = useRef(0)
   const [error, setError] = useState('')
 
-  const filtered = useMemo(() => filterAndSortItems(items, query), [items, query])
+  const filtered = useMemo(() => filterAndSortItems(items, query.trim()), [items, query])
 
   // Load vault items
   const loadVault = useCallback(async () => {
-    if (!vaultKey || !userId) return
+    const generation = ++loadGeneration.current
+    if (!vaultKey || !userId) {
+      loadInProgress.current = false
+      setLoading(false)
+      return
+    }
 
     try {
+      loadInProgress.current = true
       setLoading(true)
       const data = await vaultAPI.getItems()
+      if (generation !== loadGeneration.current) return
       const opened = await Promise.all(
         data.items.map(async (item: any) => ({
           ...item,
           ...(await decryptVaultItem(vaultKey, userId, item.id, item.nonce, item.ciphertext)),
         }))
       )
+      if (generation !== loadGeneration.current) return
       setItems(opened)
+      setSelected((current) => {
+        if (!current) return null
+        return opened.find((item) => item.id === current.id) ?? null
+      })
     } catch (e) {
-      setError(humanizeError(e))
+      if (generation === loadGeneration.current) setError(humanizeError(e))
     } finally {
-      setLoading(false)
+      if (generation === loadGeneration.current) {
+        loadInProgress.current = false
+        setLoading(false)
+      }
     }
   }, [vaultKey, userId])
 
   useEffect(() => {
     void loadVault()
+    return () => { loadGeneration.current++ }
   }, [loadVault])
 
   const createItem = async (domain: string, account: string, rules: PasswordRules) => {
-    if (!vaultKey || !userId) return
+    if (!vaultKey || !userId) return { error: 'Разблокируйте хранилище.' }
+    if (loading || loadInProgress.current) return { error: 'Дождитесь загрузки хранилища.' }
 
     try {
       const normalized = normalizeDomain(domain)
       const trimmedAccount = normalizeAccount(account)
 
-      // Validate rules
       const validationError = validateRules(rules)
-      if (validationError) {
-        setError(validationError)
-        return
-      }
-
-      if (rules.length < 6 || rules.length > 128) {
-        setError('Длина пароля должна быть от 6 до 128 символов')
-        return
-      }
+      if (validationError) return { error: validationError }
 
       // Check for duplicate
       const duplicate = items.find(
@@ -84,11 +94,7 @@ export function useVault(
           duplicate.rules.symbols === rules.symbols
 
         if (rulesMatch) {
-          setError(
-            `Запись для ${normalized} (${trimmedAccount}) с такими же правилами уже существует.\n\n` +
-              `Пароль детерминированный — дубликат создаст идентичный пароль.`
-          )
-          return
+          return { error: `Запись для ${normalized} (${trimmedAccount}) с такими же правилами уже существует.` }
         }
 
         if (
@@ -100,7 +106,7 @@ export function useVault(
               `Всё равно создать дубликат?`
           )
         ) {
-          return
+          return {}
         }
       }
 
@@ -113,11 +119,10 @@ export function useVault(
 
       await vaultAPI.createItem(item.id, sealed, csrfToken)
       const newItem = { ...item, ...sealed }
-      setItems([...items, newItem])
-      setSelected(newItem)
-      return newItem
+      setItems((current) => [...current, newItem])
+      return { item: newItem }
     } catch (e) {
-      setError(humanizeError(e))
+      return { error: humanizeError(e) }
     }
   }
 
@@ -125,6 +130,12 @@ export function useVault(
     if (!vaultKey || !userId) return
 
     try {
+      const validationError = validateRules(item.rules)
+      if (validationError) {
+        setError(validationError)
+        return
+      }
+
       const sealed = await encryptVaultItem(vaultKey, userId, item.id, {
         domain: item.domain,
         account: item.account,
@@ -133,8 +144,8 @@ export function useVault(
 
       await vaultAPI.updateItem(item.id, sealed, csrfToken)
       const updated = { ...item, ...sealed }
-      setItems(items.map((i) => (i.id === item.id ? updated : i)))
-      setSelected(updated)
+      setItems((current) => current.map((i) => (i.id === item.id ? updated : i)))
+      setSelected((current) => current?.id === updated.id ? updated : current)
       return updated
     } catch (e) {
       setError(humanizeError(e))
@@ -145,11 +156,10 @@ export function useVault(
     try {
       await vaultAPI.deleteItem(item.id, csrfToken)
       setItems((current) => current.filter((value) => value.id !== item.id))
-      if (selected?.id === item.id) {
-        setSelected(null)
-      }
+      setSelected((current) => (current?.id === item.id ? null : current))
+      return null
     } catch (e) {
-      setError(humanizeError(e))
+      return humanizeError(e)
     }
   }
 

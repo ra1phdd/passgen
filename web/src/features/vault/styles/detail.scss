@@ -3,6 +3,7 @@
 .detail-panel {
   position: sticky;
   top: calc(var(--height-topbar) + var(--space-6));
+  min-width: 0;
   padding: var(--space-6);
   border: var(--border-width-emphasis) solid var(--color-border);
   border-radius: var(--radius-md);
@@ -13,9 +14,15 @@
   display: flex;
   justify-content: space-between;
   align-items: start;
+  gap: var(--space-3);
   margin-bottom: var(--space-5);
   padding-bottom: var(--space-4);
   border-bottom: var(--border-width) solid var(--color-border-subtle);
+
+  > div {
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
 
   h2 {
     overflow-wrap: anywhere;
@@ -26,12 +33,10 @@
   .muted {
     font-size: var(--text-2xs);
     color: var(--color-text-tertiary);
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
   }
 
-  .danger {
-    margin-left: auto;
+  > .icon-button {
+    flex-shrink: 0;
   }
 
   .danger + .detail-clear {
@@ -124,6 +129,27 @@
   }
 }
 
+.detail-panel {
+  .switch-label {
+    min-height: 2rem;
+  }
+
+  .rule-feedback {
+    font-size: var(--text-xs);
+    line-height: var(--leading-relaxed);
+  }
+
+  .secret-box + .rule-feedback {
+    margin-top: var(--space-2);
+  }
+}
+
+@media (pointer: coarse) {
+  .detail-panel .switch-label {
+    min-height: 2.75rem;
+  }
+}
+
 /* Switch */
 .switch-label {
   position: relative;
@@ -137,6 +163,11 @@
     position: absolute;
     opacity: 0;
     pointer-events: none;
+
+    &:focus-visible + .switch {
+      outline: var(--border-width-emphasis) solid var(--color-accent);
+      outline-offset: var(--space-1);
+    }
   }
 }
 
@@ -233,6 +264,7 @@
   display: flex;
   justify-content: space-between;
   align-items: center;
+  flex-wrap: wrap;
   gap: var(--space-3);
   margin-top: var(--space-4);
   padding-top: var(--space-4);

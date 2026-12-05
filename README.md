@@ -34,7 +34,7 @@ There is no master-password recovery. Losing a master password makes that user's
 
 ## Quick start
 
-Requirements: Go 1.27.1 or newer, Node.js 22 or newer, npm, and a browser with WebCrypto and WebAssembly support.
+Requirements: Go 1.27.1 or newer, Node.js 22.22.2+ (Node 22 LTS) or a newer supported LTS, npm, and a browser with WebCrypto and WebAssembly support.
 
 ```bash
 cp .env.example .env
@@ -116,7 +116,7 @@ Or use the production Docker Compose stack in `deploy/`.
 
 ### Building from source
 
-Requirements: Go 1.27.1+, Node.js 22+, npm
+Requirements: Go 1.27.1+, Node.js 22.22.2+ (Node 22 LTS) or a newer supported LTS, npm
 
 ```bash
 # Clone the repository
@@ -156,8 +156,7 @@ Full documentation:
 
 **Frontend:**
 - React 19 with TypeScript
-- Vite 6 for build tooling
-- React Router 7 for routing
+- Vite for build tooling
 - SCSS for styling with CSS custom properties
 - Lucide React for icons
 - Vitest for testing

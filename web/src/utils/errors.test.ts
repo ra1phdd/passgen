@@ -9,4 +9,11 @@ describe('humanizeError', () => {
   it('translates an invalid TOTP code', () => {
     expect(humanizeError(new Error('code is incorrect'))).toBe('Неверный код. Проверьте код в приложении.')
   })
+
+  it('explains CSRF and configured-origin rejections', () => {
+    expect(humanizeError(new Error('CSRF token is missing or invalid; reload the page and sign in again')))
+      .toContain('CSRF')
+    expect(humanizeError(new Error('Origin header is missing or does not match the configured public origin')))
+      .toContain('PASSGEN_PUBLIC_ORIGIN')
+  })
 })

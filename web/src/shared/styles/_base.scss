@@ -48,7 +48,8 @@ button {
 button:focus-visible,
 input:focus-visible,
 select:focus-visible,
-textarea:focus-visible {
+textarea:focus-visible,
+a:focus-visible {
   outline: var(--border-width-emphasis) solid var(--color-accent);
-  outline-offset: 0;
+  outline-offset: 2px;
 }

@@ -34,7 +34,7 @@
 
 ## Быстрый запуск
 
-Нужны Go 1.27.1+, Node.js 22+, npm и браузер с WebCrypto/WebAssembly.
+Нужны Go 1.27.1+, Node.js 22.22.2+ (ветка 22 LTS) или более новая поддерживаемая LTS-ветка, npm и браузер с WebCrypto/WebAssembly.
 
 ```bash
 cp .env.example .env
@@ -99,7 +99,7 @@ docker run -d -p 8080:8080 \
 
 ### Сборка из исходников
 
-Требования: Go 1.27.1+, Node.js 22+, npm
+Требования: Go 1.27.1+, Node.js 22.22.2+ (ветка 22 LTS) или более новая поддерживаемая LTS-ветка, npm
 
 ```bash
 # Клонируйте репозиторий
@@ -139,8 +139,7 @@ go build -o passgen ./cmd/main
 
 **Frontend:**
 - React 19 с TypeScript
-- Vite 6 для сборки
-- React Router 7 для роутинга
+- Vite для сборки
 - SCSS для стилей с CSS custom properties
 - Lucide React для иконок
 - Vitest для тестирования

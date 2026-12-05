@@ -13,7 +13,7 @@ Thank you for considering contributing to Passgen! This guide will help you unde
 ### Prerequisites
 
 - Go 1.27.1 or newer
-- Node.js 22 or newer
+- Node.js 22.22.2+ (Node 22 LTS) or a newer supported LTS
 - npm
 - golangci-lint
 - Docker (optional, for testing containerized builds)

@@ -15,9 +15,13 @@
 /* Content Grid */
 .content-grid {
   display: grid;
-  grid-template-columns: 1fr 26rem;
+  grid-template-columns: minmax(0, 1fr) minmax(0, 26rem);
   gap: var(--space-5);
   align-items: start;
+
+  > * {
+    min-width: 0;
+  }
 }
 
 /* Responsive Design */

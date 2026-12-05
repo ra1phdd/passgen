@@ -3,7 +3,9 @@
 .totp-qr {
   display: block;
   width: 13rem;
-  height: 13rem;
+  max-width: 100%;
+  height: auto;
+  aspect-ratio: 1;
   margin: var(--space-5) auto var(--space-3);
   border: var(--border-width) solid var(--color-border);
   border-radius: var(--radius-sm);
@@ -48,9 +50,10 @@
 }
 
 .backup-codes {
-  display: block;
-  max-height: 8rem;
-  overflow: auto;
+  display: grid;
+  gap: var(--space-1);
+  list-style: none;
+  margin: var(--space-2) 0 var(--space-4);
   padding: var(--space-3);
   background: var(--color-bg);
   border: var(--border-width) solid var(--color-border-subtle);
@@ -58,5 +61,10 @@
   color: var(--color-accent);
   font-size: var(--text-xs);
   line-height: var(--leading-relaxed);
-  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.backup-status {
+  color: var(--color-text-secondary);
+  font-size: var(--text-xs);
 }

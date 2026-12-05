@@ -8,7 +8,8 @@ console.log(`[Passgen] Build: ${__COMMIT_SHA__}`)
 
 // Register service worker (can be disabled with VITE_DISABLE_SW=true)
 if (__ENABLE_SW__) {
-  navigator.serviceWorker?.register('/sw.js').catch(() => undefined)
+  const workerURL = `${import.meta.env.BASE_URL.replace(/\/$/, '')}/sw.js`
+  navigator.serviceWorker?.register(workerURL).catch(() => undefined)
   console.log('[Passgen] Service worker enabled')
 } else {
   console.log('[Passgen] Service worker disabled (development mode)')

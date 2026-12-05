@@ -9,7 +9,7 @@
 ## Prerequisites
 
 - Go 1.27.1 or newer.
-- Node.js 22 or newer and npm.
+- Node.js 22.22.2+ (Node 22 LTS) or a newer supported LTS, and npm.
 - Docker for image and Compose checks.
 - A browser with WebCrypto and WebAssembly support.
 

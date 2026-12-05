@@ -1,20 +1,27 @@
 import React from 'react'
 import { Plus, Clipboard, X } from 'lucide-react'
-import { useAdmin } from '../hooks/useAdmin'
+import { useAdmin, type AdminTab } from '../hooks/useAdmin'
 import type { User } from '../../../core/api/auth'
-import { useToastContext } from '../../../shared/context/ToastContext'
+import { useFocusTrap } from '../../../shared/hooks/useFocusTrap'
 
 interface AdminModalProps {
   currentUser: User
   csrfToken: string
   onClose: () => void
+  onIssuingInvitation?: (pending: boolean) => void
 }
 
-export function AdminModal({ currentUser, csrfToken, onClose }: AdminModalProps) {
-  const toast = useToastContext()
+function readAdminTab(): AdminTab {
+  const route = window.history.state?.passgenRoute
+  return route?.type === 'admin' && (route.tab === 'invitations' || route.tab === 'sessions') ? route.tab : 'users'
+}
+
+export function AdminModal({ currentUser, csrfToken, onClose, onIssuingInvitation }: AdminModalProps) {
+  const dialogRef = useFocusTrap<HTMLDivElement>()
+  const [feedback, setFeedback] = React.useState<{ message: string; error: boolean } | null>(null)
 
   const handleSuccess = (message: string) => {
-    toast.success(message, { duration: 4000 })
+    setFeedback({ message, error: false })
   }
 
   const {
@@ -22,69 +29,127 @@ export function AdminModal({ currentUser, csrfToken, onClose }: AdminModalProps)
     invitations,
     sessions,
     inviteToken,
-    setInviteToken,
     activeTab,
     copied,
-    loading,
+    list,
+    creating,
+    mutating,
+    error,
     createInvitation,
     revokeInvitation,
     revokeSession,
     blockUser,
     deleteUser,
     switchTab,
-    loadUsers,
     copyInviteToken,
-  } = useAdmin(csrfToken, handleSuccess)
+  } = useAdmin(csrfToken, handleSuccess, readAdminTab())
+  const loadList = list.load
+  const loading = list.loading || (creating && (activeTab === 'users' || activeTab === 'invitations'))
+
+  React.useLayoutEffect(() => {
+    onIssuingInvitation?.(creating)
+    return () => onIssuingInvitation?.(false)
+  }, [creating, onIssuingInvitation])
+
+  const selectTab = (tab: AdminTab) => {
+    setFeedback(null)
+    const state = window.history.state
+    if (state?.passgenRoute?.type === 'admin') {
+      window.history.replaceState({ ...state, passgenRoute: { ...state.passgenRoute, tab } }, '')
+    }
+    void switchTab(tab)
+  }
+
+  const handleCopyInviteToken = async () => {
+    try {
+      await copyInviteToken()
+    } catch {
+      setFeedback({ message: 'Не удалось скопировать приглашение. Проверьте разрешение на доступ к буферу обмена.', error: true })
+    }
+  }
 
   React.useEffect(() => {
-    void loadUsers()
-  }, [loadUsers])
+    void loadList()
+  }, [loadList])
 
   // Close on Escape key
   React.useEffect(() => {
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
+      if (e.key === 'Escape' && !creating) {
         onClose()
       }
     }
 
     window.addEventListener('keydown', handleKeyDown)
     return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [onClose])
+  }, [creating, onClose])
 
   return (
     <div className="overlay" role="presentation">
-      <div className="modal admin-modal">
-        <button className="icon-button modal-close" title="Закрыть" onClick={onClose}>
-          <X size={16} />
-        </button>
-        <h2>Администрирование</h2>
-        <p className="muted">Управляйте пользователями, приглашениями и активными сессиями.</p>
-
-        <div className="admin-tabs">
+      <div
+        ref={dialogRef}
+        className="modal admin-modal"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="admin-modal-title"
+      >
+        <div className="modal-heading">
+          <h2 id="admin-modal-title">Администрирование</h2>
           <button
+            className="icon-button modal-close"
+            type="button"
+            aria-label="Закрыть администрирование"
+            disabled={creating}
+            onClick={onClose}
+          >
+            <X size={16} />
+          </button>
+        </div>
+        <p className="muted">Управляйте пользователями, приглашениями и активными сессиями.</p>
+        {error && <p className="error" role="alert">{error}</p>}
+        {feedback && (!error || feedback.error) && <p className={feedback.error ? 'error' : 'muted'} role={feedback.error ? 'alert' : 'status'}>{feedback.message}</p>}
+
+        <div className="admin-tabs" role="group" aria-label="Разделы администрирования">
+          <button
+            type="button"
             className={activeTab === 'users' ? 'active' : ''}
-            onClick={() => switchTab('users')}
+            aria-pressed={activeTab === 'users'}
+            onClick={() => selectTab('users')}
           >
             Пользователи
           </button>
           <button
+            type="button"
             className={activeTab === 'invitations' ? 'active' : ''}
-            onClick={() => switchTab('invitations')}
+            aria-pressed={activeTab === 'invitations'}
+            onClick={() => selectTab('invitations')}
           >
             Приглашения
           </button>
           <button
+            type="button"
             className={activeTab === 'sessions' ? 'active' : ''}
-            onClick={() => switchTab('sessions')}
+            aria-pressed={activeTab === 'sessions'}
+            disabled={creating}
+            onClick={() => selectTab('sessions')}
           >
             Сессии
           </button>
         </div>
 
-        {activeTab === 'users' && (
+        {list.error && <p className="error" role="alert">Не удалось загрузить список. {list.error}</p>}
+        {(list.loaded || list.error) && (
+          <div className="admin-refresh">
+            <button type="button" className="text-button" onClick={() => void list.load(true)} disabled={list.loading || mutating}>
+              {list.error ? 'Повторить загрузку' : 'Обновить список'}
+            </button>
+          </div>
+        )}
+
+        {creating && <p className="muted" role="status">Создаём приглашение. Дождитесь получения кода.</p>}
+        {activeTab !== 'sessions' && (
           <>
-            <button className="primary" onClick={createInvitation} disabled={loading}>
+            <button type="button" className="primary" onClick={createInvitation} disabled={mutating}>
               <Plus size={16} />
               Создать приглашение
             </button>
@@ -93,14 +158,22 @@ export function AdminModal({ currentUser, csrfToken, onClose }: AdminModalProps)
                 <code>{inviteToken}</code>
                 <button
                   className="icon-button"
+                  type="button"
                   title="Скопировать приглашение"
-                  onClick={copyInviteToken}
+                  aria-label="Скопировать приглашение"
+                  onClick={() => void handleCopyInviteToken()}
                 >
                   <Clipboard size={16} />
                 </button>
-                {copied && <div className="copy-toast">Скопировано</div>}
+                {copied && <div className="copy-toast" role="status">Скопировано</div>}
               </div>
             )}
+          </>
+        )}
+
+        {activeTab === 'users' && (
+          <>
+            {list.loading && <p className="muted" role="status">Загрузка...</p>}
             <div className="admin-list">
               {users.map((user) => (
                 <div className="admin-row" key={user.id}>
@@ -110,16 +183,18 @@ export function AdminModal({ currentUser, csrfToken, onClose }: AdminModalProps)
                       {user.role} · {user.status}
                     </small>
                   </span>
-                  <span>
-                    <button className="text-button" onClick={() => blockUser(user)}>
-                      {user.status === 'active' ? 'Заблокировать' : 'Разблокировать'}
-                    </button>
-                    {user.id !== currentUser.id && (
-                      <button className="text-button danger-text" onClick={() => deleteUser(user)}>
+                  {user.id === currentUser.id ? (
+                    <small>Свою учётную запись нельзя заблокировать или удалить</small>
+                  ) : (
+                    <span>
+                      <button className="text-button" onClick={() => blockUser(user)} disabled={loading || mutating}>
+                        {user.status === 'active' ? 'Заблокировать' : 'Разблокировать'}
+                      </button>
+                      <button className="text-button danger-text" onClick={() => deleteUser(user)} disabled={loading || mutating}>
                         Удалить
                       </button>
-                    )}
-                  </span>
+                    </span>
+                  )}
                 </div>
               ))}
             </div>
@@ -128,19 +203,28 @@ export function AdminModal({ currentUser, csrfToken, onClose }: AdminModalProps)
 
         {activeTab === 'invitations' && (
           <div className="admin-list">
-            {invitations.length === 0 && <p className="muted">Приглашений нет.</p>}
+            {loading && <p className="muted" role="status">Загрузка...</p>}
+            {!loading && list.loaded && !list.error && invitations.length === 0 && <p className="muted">Приглашений нет.</p>}
             {invitations.map((invitation) => (
               <div className="admin-row" key={invitation.id}>
                 <span>
                   <strong>{invitation.id}</strong>
-                  <small>до {new Date(invitation.expires_at).toLocaleString()}</small>
+                  <small>{invitation.used ? 'Использовано' : `до ${new Date(invitation.expires_at).toLocaleString()}`}</small>
                 </span>
-                <button
-                  className="text-button danger-text"
-                  onClick={() => revokeInvitation(invitation.id)}
-                >
-                  Отозвать
-                </button>
+                {!invitation.used && (
+                  <button
+                    type="button"
+                    className="text-button danger-text"
+                    onClick={() => {
+                      if (window.confirm(`Отозвать приглашение ${invitation.id}? Этот код больше не позволит зарегистрироваться.`)) {
+                        void revokeInvitation(invitation.id)
+                      }
+                    }}
+                    disabled={loading || mutating}
+                  >
+                    Отозвать
+                  </button>
+                )}
               </div>
             ))}
           </div>
@@ -148,18 +232,22 @@ export function AdminModal({ currentUser, csrfToken, onClose }: AdminModalProps)
 
         {activeTab === 'sessions' && (
           <div className="admin-list">
-            {sessions.length === 0 && <p className="muted">Активных сессий нет.</p>}
+            {loading && <p className="muted" role="status">Загрузка...</p>}
+            {!loading && list.loaded && !list.error && sessions.length === 0 && <p className="muted">Активных сессий нет.</p>}
             {sessions.map((session) => (
               <div className="admin-row" key={session.id}>
                 <span>
-                  <strong>{session.user_id}</strong>
+                  <strong>{session.username || session.user_id}</strong>
+                  {session.current && <small>Текущая сессия</small>}
+                  <small>ID сессии: {session.id}</small>
                   <small>
                     последняя активность: {new Date(session.last_seen_at).toLocaleString()}
                   </small>
                 </span>
                 <button
                   className="text-button danger-text"
-                  onClick={() => revokeSession(session.id)}
+                  onClick={() => void revokeSession(session)}
+                  disabled={loading || mutating}
                 >
                   Отозвать
                 </button>

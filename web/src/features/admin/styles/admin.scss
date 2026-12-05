@@ -6,6 +6,7 @@
 
 .admin-tabs {
   display: flex;
+  flex-wrap: wrap;
   gap: 0;
   margin: var(--space-4) 0 var(--space-5);
   border-bottom: var(--border-width) solid var(--color-border-subtle);
@@ -30,6 +31,10 @@
       border-bottom-color: var(--color-accent);
     }
   }
+}
+
+.admin-refresh {
+  margin-bottom: var(--space-3);
 }
 
 .invite-output {
@@ -65,6 +70,11 @@
     letter-spacing: 0.05em;
     pointer-events: none;
     animation: copy-toast-life 2.2s ease-out forwards;
+
+    @media (prefers-reduced-motion: reduce) {
+      animation: none;
+      opacity: 1;
+    }
   }
 }
 
@@ -88,13 +98,13 @@
     display: grid;
     gap: var(--space-1);
     min-width: 0;
+    max-width: 100%;
   }
 
   strong {
     font-size: var(--text-sm);
     font-weight: var(--font-medium);
-    overflow: hidden;
-    text-overflow: ellipsis;
+    overflow-wrap: anywhere;
   }
 
   small {
@@ -102,12 +112,26 @@
     color: var(--color-text-tertiary);
     text-transform: uppercase;
     letter-spacing: 0.05em;
+    min-width: 0;
+    overflow-wrap: anywhere;
   }
 
   > span:last-child {
     display: flex;
     gap: var(--space-3);
     white-space: nowrap;
+  }
+}
+
+@media (max-width: 480px) {
+  .admin-row {
+    align-items: flex-start;
+    flex-direction: column;
+
+    > span:last-child {
+      flex-wrap: wrap;
+      white-space: normal;
+    }
   }
 }
 

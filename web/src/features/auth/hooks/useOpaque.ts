@@ -13,26 +13,42 @@ declare global {
   }
 }
 
-/**
- * Hook to load and access OPAQUE WASM module
- */
+let loadingModule: Promise<NonNullable<Window['passgenOpaque']>> | undefined
+
+function loadOpaque() {
+  if (window.passgenOpaque) return Promise.resolve(window.passgenOpaque)
+  loadingModule ??= (async () => {
+    const go = new (window as any).Go()
+    const { instance } = await WebAssembly.instantiateStreaming(fetch(BASE_PATH + '/opaque.wasm'), go.importObject)
+    // The Go runtime lives for the page lifetime; it registers the API when it starts.
+    void go.run(instance).catch(() => undefined)
+    if (!window.passgenOpaque) throw new Error('OPAQUE module did not initialize')
+    return window.passgenOpaque
+  })().catch((error: unknown) => {
+    loadingModule = undefined
+    throw error
+  })
+  return loadingModule
+}
+
 export function useOpaque() {
-  const [ready, setReady] = useState(false)
   const [opaque, setOpaque] = useState<Window['passgenOpaque'] | null>(null)
+  const [error, setError] = useState(false)
+  const [attempt, setAttempt] = useState(0)
+
+  const retry = () => {
+    setError(false)
+    setAttempt((value) => value + 1)
+  }
 
   useEffect(() => {
-    const go = new (window as any).Go()
-    WebAssembly.instantiateStreaming(fetch(BASE_PATH + '/opaque.wasm'), go.importObject)
-      .then(result => {
-        go.run(result.instance)
-        setReady(true)
-        setOpaque(window.passgenOpaque || null)
-      })
-      .catch(() => {
-        setReady(false)
-        setOpaque(null)
-      })
-  }, [])
+    let active = true
+    void loadOpaque().then(
+      (module) => { if (active) setOpaque(module) },
+      () => { if (active) setError(true) },
+    )
+    return () => { active = false }
+  }, [attempt])
 
-  return { ready, opaque }
+  return { ready: Boolean(opaque), opaque, error, retry }
 }

@@ -1,5 +1,5 @@
 import React, { useState } from 'react'
-import { Plus, Search, LogOut, Settings2, ShieldCheck, KeyRound, X } from 'lucide-react'
+import { Plus, Search, LogOut, Settings2, ShieldCheck, KeyRound, X, LoaderCircle } from 'lucide-react'
 import { VaultList } from './VaultList'
 import { DetailPanel } from './DetailPanel'
 import { CreatePasswordModal } from './CreatePasswordModal'
@@ -7,8 +7,26 @@ import { useVault, type VaultItem } from '../hooks/useVault'
 import { defaultRules as getDefaultRules, type PasswordRules } from '../../../generator'
 import { useNotifications } from '../../../shared/hooks/useNotifications'
 import { useToastContext } from '../../../shared/context/ToastContext'
+import { useFocusTrap } from '../../../shared/hooks/useFocusTrap'
 
 const defaultRules = getDefaultRules()
+
+type VaultRoute = { type: 'vault' } | { type: 'vault-item'; id: string }
+type VaultPosition = { owner: string; key: string }
+
+function isExternalDialogRoute(type: unknown) {
+  return type === 'admin' || type === 'totp-setup'
+}
+
+function readVaultRoute(owner: string): VaultRoute | null {
+  const { passgenRoute, passgenVaultPosition: position } = window.history.state ?? {}
+  const route = passgenRoute?.type === 'challenge' ? passgenRoute.returnTo : passgenRoute
+  if (isExternalDialogRoute(route?.type)) return null
+  if (route?.type === 'vault-item' && position?.owner === owner && typeof route.id === 'string') {
+    return { type: 'vault-item', id: route.id }
+  }
+  return { type: 'vault' }
+}
 
 interface VaultScreenProps {
   user: {
@@ -21,6 +39,7 @@ interface VaultScreenProps {
   csrfToken: string
   onLogout: () => void
   onStartTOTP: () => void
+  totpSetupLoading?: boolean
   onOpenAdmin: () => void
 }
 
@@ -30,10 +49,12 @@ export function VaultScreen({
   csrfToken,
   onLogout,
   onStartTOTP,
+  totpSetupLoading = false,
   onOpenAdmin,
 }: VaultScreenProps) {
   const toast = useToastContext()
   const {
+    items,
     filtered,
     selected,
     setSelected,
@@ -55,8 +76,48 @@ export function VaultScreen({
   })
 
   const [createOpen, setCreateOpen] = useState(false)
-  const [rules, setRules] = useState<PasswordRules>(defaultRules)
+  const [createId, setCreateId] = useState<string | null>(null)
+  const createIdRef = React.useRef<string | null>(null)
+  const createTriggerRef = React.useRef<HTMLButtonElement>(null)
+  const primaryCreateRef = React.useRef<HTMLButtonElement>(null)
+  const searchRef = React.useRef<HTMLInputElement>(null)
+  const detailRef = React.useRef<HTMLDivElement>(null)
+  const revealDetails = React.useRef(false)
+  const [drafts, setDrafts] = useState<Map<string, PasswordRules>>(() => new Map())
+  const rules = (selected && drafts.get(selected.id)) ?? selected?.rules ?? defaultRules
   const [pendingDelete, setPendingDelete] = useState<VaultItem | null>(null)
+  const [deleteError, setDeleteError] = useState('')
+  const [deleting, setDeleting] = useState(false)
+  const deletingRef = React.useRef(false)
+  const deleteTriggerRef = React.useRef<HTMLElement>(null)
+  const deletePositionRef = React.useRef<{ passgenVaultDialog: { type: 'delete'; id: string } } | null>(null)
+  const [savingRules, setSavingRules] = useState(false)
+  const savingRulesRef = React.useRef(false)
+  const deleteDialogRef = useFocusTrap<HTMLDivElement>(!!pendingDelete, deleteTriggerRef)
+  const queriesByPosition = React.useRef(new Map<string, string>())
+  const [route, setRoute] = useState(() => readVaultRoute(user.id))
+  const isVaultDialogBlocked = () => totpSetupLoading || isExternalDialogRoute(window.history.state?.passgenRoute?.type)
+  const vaultDialogBlocked = isVaultDialogBlocked()
+  const createDisabled = loading || vaultDialogBlocked
+
+  const writeVaultRoute = (next: VaultRoute, replace = false) => {
+    const position: VaultPosition = { owner: user.id, key: crypto.randomUUID() }
+    const state = { passgenRoute: next, passgenVaultPosition: position }
+    if (replace) window.history.replaceState(state, '')
+    else window.history.pushState(state, '')
+    return position.key
+  }
+
+  const changeQuery = (value: string) => {
+    let position: VaultPosition | undefined = window.history.state?.passgenVaultPosition
+    if (position?.owner !== user.id) {
+      position = { owner: user.id, key: crypto.randomUUID() }
+      window.history.replaceState({ ...window.history.state, passgenVaultPosition: position }, '', window.location.href)
+    }
+    if (value) queriesByPosition.current.set(position.key, value)
+    else queriesByPosition.current.delete(position.key)
+    setQuery(value)
+  }
 
   const rulesChanged =
     selected &&
@@ -64,55 +125,210 @@ export function VaultScreen({
       selected.rules.digits !== rules.digits ||
       selected.rules.symbols !== rules.symbols)
 
+  const confirmDiscardRules = () =>
+    !rulesChanged || window.confirm('Есть несохранённые изменения правил. Отменить их?')
+
+  const clearDraft = (id: string, submitted?: PasswordRules) => {
+    setDrafts((current) => {
+      if (!current.has(id) || (submitted && current.get(id) !== submitted)) return current
+      const next = new Map(current)
+      next.delete(id)
+      return next
+    })
+  }
+
+  const changeRules = (change: Partial<PasswordRules>) => {
+    if (!selected) return
+    setDrafts((current) => new Map(current).set(selected.id, { ...(current.get(selected.id) ?? selected.rules), ...change }))
+  }
+
+  const openItem = (item: VaultItem, replace = false) => {
+    const next: VaultRoute = { type: 'vault-item', id: item.id }
+    const key = writeVaultRoute(next, replace)
+    if (query) queriesByPosition.current.set(key, query)
+    setRoute(next)
+    setSelected(item)
+  }
+
+  const selectItem = (item: VaultItem, reveal = false) => {
+    const revealOnNarrowScreen = reveal && window.matchMedia('(max-width: 768px)').matches
+    if (item.id === selected?.id) {
+      if (revealOnNarrowScreen) detailRef.current?.scrollIntoView()
+      return true
+    }
+    if (!confirmDiscardRules()) return false
+    if (selected) clearDraft(selected.id)
+    revealDetails.current = revealOnNarrowScreen
+    openItem(item)
+    return true
+  }
+
+  React.useEffect(() => {
+    if (revealDetails.current) {
+      revealDetails.current = false
+      detailRef.current?.scrollIntoView()
+    }
+  }, [selected?.id])
+
+  const clearSelection = () => {
+    if (!selected && !query) return
+    if (!confirmDiscardRules()) return
+    if (selected) clearDraft(selected.id)
+    const next: VaultRoute = { type: 'vault' }
+    writeVaultRoute(next)
+    setRoute(next)
+    setSelected(null)
+    setQuery('')
+  }
+
+  React.useEffect(() => {
+    const applyHistoryPosition = () => {
+      const { passgenVaultDialog: dialog, passgenVaultPosition: position } = window.history.state ?? {}
+      const deletePosition = deletePositionRef.current
+      if (deletingRef.current && deletePosition) {
+        // Keep the request and its eventual error in the original dialog.
+        if (dialog?.id !== deletePosition.passgenVaultDialog.id) window.history.pushState(deletePosition, '')
+        return
+      }
+      setCreateOpen(!!createIdRef.current && dialog?.type === 'create' && dialog.id === createIdRef.current)
+      deletePositionRef.current = null
+      setPendingDelete(null)
+      setDeleteError('')
+      const next = readVaultRoute(user.id)
+      if (!next) return
+      setQuery(position?.owner === user.id ? queriesByPosition.current.get(position.key) ?? '' : '')
+      setRoute(next)
+    }
+
+    window.addEventListener('popstate', applyHistoryPosition)
+    return () => window.removeEventListener('popstate', applyHistoryPosition)
+  }, [setQuery, user.id])
+
+  React.useEffect(() => {
+    if (!route || loading) return
+    const item = route.type === 'vault-item' ? items.find((candidate) => candidate.id === route.id) : null
+    if (item?.id !== selected?.id) setSelected(item ?? null)
+  }, [items, loading, route, selected?.id, setSelected])
+
+  const openCreate = (event: React.MouseEvent<HTMLButtonElement>) => {
+    if (loading || isVaultDialogBlocked() || deletePositionRef.current) return
+    const id = crypto.randomUUID()
+    createTriggerRef.current = event.currentTarget
+    createIdRef.current = id
+    setCreateId(id)
+    window.history.pushState({ ...window.history.state, passgenVaultDialog: { type: 'create', id } }, '')
+    setCreateOpen(true)
+  }
+
+  const closeCreate = () => {
+    createIdRef.current = null
+    setCreateId(null)
+    setCreateOpen(false)
+    if (window.history.state?.passgenVaultDialog?.type === 'create') window.history.back()
+  }
+
   const handleCreate = async (domain: string, account: string, itemRules: PasswordRules) => {
-    const item = await createItem(domain, account, itemRules)
+    const id = createIdRef.current
+    if (!id || window.history.state?.passgenVaultDialog?.id !== id || isVaultDialogBlocked()) return
+    const { item, error } = await createItem(domain, account, itemRules)
     if (item) {
-      setCreateOpen(false)
-      setError('') // Clear any previous errors when successfully created
+      if (createIdRef.current === id) {
+        if (createTriggerRef.current?.closest('.empty')) createTriggerRef.current = primaryCreateRef.current
+        if (window.history.state?.passgenVaultDialog?.id === id) openItem(item, true)
+        createIdRef.current = null
+        setCreateId(null)
+        setCreateOpen(false)
+      }
       toast.success('Запись создана', {
-        message: `Пароль для ${domain} готов к генерации`,
+        message: `Пароль для ${item.domain} готов к генерации`,
         duration: 4000,
       })
     }
+    return error
   }
 
   const handleSaveRules = async () => {
-    if (!selected || !rulesChanged) return
-    const updated = await updateItem({ ...selected, rules })
-    if (updated) {
-      // Trigger password regeneration after rules are saved
-      setSelected(updated)
-      setRules(updated.rules)
-      toast.success('Правила обновлены', {
-        message: 'Новый пароль будет сгенерирован с новыми правилами',
-        duration: 4000,
-      })
+    if (!selected || !rulesChanged || savingRulesRef.current) return
+
+    savingRulesRef.current = true
+    setSavingRules(true)
+    try {
+      const updated = await updateItem({ ...selected, rules })
+      if (updated) {
+        clearDraft(updated.id, rules)
+        toast.success('Правила обновлены', {
+          message: 'Новый пароль будет сгенерирован с новыми правилами',
+          duration: 4000,
+        })
+      }
+    } finally {
+      savingRulesRef.current = false
+      setSavingRules(false)
     }
   }
 
+  const openDelete = () => {
+    if (!selected || deletingRef.current || isVaultDialogBlocked()) return
+    const id = crypto.randomUUID()
+    const position = { ...window.history.state, passgenVaultDialog: { type: 'delete' as const, id } }
+    deletePositionRef.current = position
+    deleteTriggerRef.current = document.activeElement instanceof HTMLElement ? document.activeElement : null
+    window.history.pushState(position, '')
+    setDeleteError('')
+    setPendingDelete(selected)
+  }
+
   const handleDelete = async () => {
-    if (!pendingDelete) return
-    const domain = pendingDelete.domain
-    await deleteItem(pendingDelete)
-    setPendingDelete(null)
-    toast.success('Запись удалена', {
-      message: `${domain} удалён из хранилища`,
-      duration: 3000,
-    })
+    if (!pendingDelete || deletingRef.current) return
+    const target = pendingDelete
+    const position = deletePositionRef.current
+    deletingRef.current = true
+    setDeleting(true)
+    setDeleteError('')
+    try {
+      const error = await deleteItem(target)
+      const currentDialog = position !== null && position === deletePositionRef.current
+        && window.history.state?.passgenVaultDialog?.id === position.passgenVaultDialog.id
+      if (error) {
+        if (currentDialog) setDeleteError(error)
+        return
+      }
+
+      if (currentDialog) {
+        deleteTriggerRef.current = searchRef.current
+        window.history.back()
+      }
+      clearDraft(target.id)
+      setPendingDelete(null)
+      toast.success('Запись удалена', {
+        message: `${target.domain} удалён из хранилища`,
+        duration: 3000,
+      })
+    } finally {
+      deletingRef.current = false
+      setDeleting(false)
+    }
+  }
+
+  const handleCancelDelete = () => {
+    if (!deletingRef.current && window.history.state?.passgenVaultDialog?.type === 'delete') {
+      window.history.back()
+    }
   }
 
   const handleGenerate = async () => {
     // Generate is handled by DetailPanel via usePasswordGeneration
   }
 
+  const selectedOutsideFilter = !!selected && !filtered.some((item) => item.id === selected.id)
+  const noMatches = !loading && !error && filtered.length === 0 && !!query.trim()
+
   // Close delete confirmation dialog on Escape
   React.useEffect(() => {
     if (!pendingDelete) return
 
     const handleKeyDown = (e: KeyboardEvent) => {
-      if (e.key === 'Escape') {
-        setPendingDelete(null)
-      }
+      if (e.key === 'Escape') handleCancelDelete()
     }
 
     window.addEventListener('keydown', handleKeyDown)
@@ -126,15 +342,11 @@ export function VaultScreen({
           className="brand"
           role="button"
           tabIndex={0}
-          onClick={() => {
-            setSelected(null)
-            setQuery('')
-          }}
+          onClick={clearSelection}
           onKeyDown={(e) => {
             if (e.key === 'Enter' || e.key === ' ') {
               e.preventDefault()
-              setSelected(null)
-              setQuery('')
+              clearSelection()
             }
           }}
         >
@@ -142,39 +354,41 @@ export function VaultScreen({
           <span>PASSGEN</span>
         </div>
         <div className="top-actions">
-          <span className="user-chip">{user.username}</span>
+          <span className="user-chip" title={user.username}>{user.username}</span>
           {!user.totp_enabled && (
-            <button className="icon-button" title="Настроить TOTP" onClick={onStartTOTP}>
-              <ShieldCheck size={17} />
+            <button className="icon-button totp-setup-action" title="Настроить TOTP" aria-label="Настроить TOTP" onClick={onStartTOTP} disabled={totpSetupLoading}>
+              {totpSetupLoading ? (
+                <><LoaderCircle className="totp-setup-spinner" size={17} aria-hidden="true" /><span>Загрузка 2FA…</span></>
+              ) : <ShieldCheck size={17} />}
             </button>
           )}
           {user.role === 'admin' && user.totp_enabled && (
-            <button className="icon-button" title="Администрирование" onClick={onOpenAdmin}>
+            <button className="icon-button" title="Администрирование" aria-label="Администрирование" onClick={onOpenAdmin}>
               <Settings2 size={17} />
             </button>
           )}
-          <button className="icon-button" title="Выйти" onClick={onLogout}>
+          <button className="icon-button" title="Выйти" aria-label="Выйти" onClick={onLogout}>
             <LogOut size={17} />
           </button>
         </div>
       </header>
 
-      <section className="workspace">
+      <section className="workspace" aria-labelledby="vault-title">
         <div className="intro">
           <div>
-            <h1>Хранилище</h1>
+            <h1 id="vault-title" tabIndex={-1}>Хранилище</h1>
             <p></p>
           </div>
-          <button className="primary create-button" onClick={() => setCreateOpen(true)}>
+          <button className="primary create-button" ref={primaryCreateRef} onClick={openCreate} disabled={createDisabled}>
             <Plus size={17} />
             Создать
           </button>
         </div>
 
         {error && (
-          <div className="notice">
+          <div className="notice" role="alert">
             <span className="error">{error}</span>
-            <button className="icon-button" onClick={() => setError('')} title="Закрыть">
+            <button className="icon-button" onClick={() => setError('')} title="Закрыть" aria-label="Закрыть сообщение об ошибке">
               <X size={15} />
             </button>
           </div>
@@ -184,21 +398,23 @@ export function VaultScreen({
           <label className="search">
             <Search size={16} />
             <input
+              ref={searchRef}
               aria-label="Поиск"
               placeholder="Поиск"
               value={query}
-              onChange={(e) => setQuery(e.target.value)}
+              onChange={(e) => changeQuery(e.target.value)}
             />
           </label>
         </div>
 
-        {filtered.length === 0 ? (
+        <div className="vault-search-status" role="status">{noMatches ? 'Не найдено. Измените запрос.' : ''}</div>
+        {filtered.length === 0 && !selected ? (
           <div className="empty">
             <KeyRound size={28} />
-            <h2>{loading ? 'Загрузка...' : query ? 'Не найдено' : 'Пусто'}</h2>
-            <p>{loading ? 'Расшифровка записей...' : query ? 'Измените запрос.' : 'Создайте первую запись.'}</p>
-            {!query && !loading && (
-              <button className="primary" onClick={() => setCreateOpen(true)}>
+            <h2>{loading ? 'Загрузка...' : error ? 'Ошибка загрузки' : noMatches ? 'Не найдено' : 'Пусто'}</h2>
+            <p>{loading ? 'Расшифровка записей...' : error ? 'Повторите попытку позже.' : noMatches ? 'Измените запрос.' : 'Создайте первую запись.'}</p>
+            {!noMatches && !loading && !error && (
+              <button className="primary" onClick={openCreate} disabled={createDisabled}>
                 <Plus size={17} />
                 Создать
               </button>
@@ -206,48 +422,70 @@ export function VaultScreen({
           </div>
         ) : (
           <div className="content-grid">
-            <VaultList
-              items={filtered}
-              selectedId={selected?.id || null}
-              onSelect={(item) => {
-                setSelected(item)
-                setRules(item.rules)
-              }}
-            />
-            <DetailPanel
-              selected={selected}
-              vaultKey={vaultKey}
-              rules={rules}
-              onRulesChange={(change) => setRules({ ...rules, ...change })}
-              onSaveRules={handleSaveRules}
-              onDelete={() => setPendingDelete(selected)}
-              onGenerate={handleGenerate}
-              rulesChanged={!!rulesChanged}
-            />
+            {filtered.length > 0 ? (
+              <VaultList items={filtered} selectedId={selected?.id ?? null} onSelect={selectItem} />
+            ) : <div className="empty"><p>Не найдено. Измените запрос.</p></div>}
+            <div className="vault-detail" ref={detailRef}>
+              {selectedOutsideFilter && (
+                <div className="muted vault-filter-notice">
+                  <p role="status">Открытая запись вне фильтра.</p>
+                  <button className="secondary" type="button" onClick={() => changeQuery('')}>Очистить поиск</button>
+                </div>
+              )}
+              <DetailPanel
+                selected={selected}
+                vaultKey={vaultKey}
+                rules={rules}
+                onRulesChange={changeRules}
+                onSaveRules={handleSaveRules}
+                savingRules={savingRules}
+                onDelete={openDelete}
+                deleteDisabled={vaultDialogBlocked}
+                onGenerate={handleGenerate}
+                rulesChanged={!!rulesChanged}
+              />
+            </div>
           </div>
         )}
       </section>
 
-      {createOpen && (
+      {createId && (
         <CreatePasswordModal
-          onClose={() => setCreateOpen(false)}
+          key={createId}
+          open={createOpen && !vaultDialogBlocked}
+          restoreFocus={createTriggerRef}
+          onClose={closeCreate}
           onCreate={handleCreate}
-          error={error}
-          onClearError={() => setError('')}
         />
       )}
 
       {pendingDelete && (
         <div className="overlay" role="presentation">
-          <div className="modal delete-confirm-modal" role="dialog" aria-modal="true">
-            <h2>Удалить запись?</h2>
-            <p className="muted">Вы точно хотите удалить эту запись?</p>
+          <div
+            ref={deleteDialogRef}
+            className="modal delete-confirm-modal"
+            role="dialog"
+            tabIndex={-1}
+            aria-modal="true"
+            aria-labelledby="delete-confirm-title"
+            aria-describedby="delete-confirm-description"
+          >
+            <h2 id="delete-confirm-title">Удалить запись?</h2>
+            <p className="muted" id="delete-confirm-description">
+              Будет удалена запись <strong>{pendingDelete.domain}</strong> — <strong>{pendingDelete.account}</strong>.
+            </p>
+            {deleteError && <p className="notice" role="alert">{deleteError}</p>}
             <div className="delete-confirm-actions">
-              <button type="button" className="secondary" onClick={() => setPendingDelete(null)}>
-                Нет
+              <button
+                type="button"
+                className="secondary"
+                onClick={handleCancelDelete}
+                disabled={deleting}
+              >
+                Отмена
               </button>
-              <button type="button" className="primary" onClick={handleDelete}>
-                Да
+              <button type="button" className="primary" onClick={handleDelete} disabled={deleting}>
+                {deleting ? 'Удаляем...' : 'Удалить'}
               </button>
             </div>
           </div>

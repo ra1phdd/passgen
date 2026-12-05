@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
-import { clearSensitiveSessionState, filterAndSortItems, isPersistedUnlockFresh, LOCAL_UNLOCK_TTL_MS } from './session-state';
+import {
+  clearSensitiveSessionState,
+  filterAndSortItems,
+  isPersistedUnlockFresh,
+  isSessionClearEvent,
+  LOCAL_UNLOCK_TTL_MS,
+  SESSION_CLEAR_STORAGE_KEY,
+} from './session-state';
 
 describe('clearSensitiveSessionState', () => {
   it('clears decrypted data, keys, search, and creation form state', () => {
@@ -35,5 +42,13 @@ describe('isPersistedUnlockFresh', () => {
   it('rejects another user and expired state', () => {
     expect(isPersistedUnlockFresh(state, 'user-2', 1_001)).toBe(false);
     expect(isPersistedUnlockFresh(state, 'user-1', 1_000 + LOCAL_UNLOCK_TTL_MS)).toBe(false);
+  });
+});
+
+describe('session clear events', () => {
+  it('recognizes only storage events for the session clear key with a value', () => {
+    expect(isSessionClearEvent({ key: SESSION_CLEAR_STORAGE_KEY, newValue: '1' })).toBe(true);
+    expect(isSessionClearEvent({ key: SESSION_CLEAR_STORAGE_KEY, newValue: null })).toBe(false);
+    expect(isSessionClearEvent({ key: 'other-key', newValue: '1' })).toBe(false);
   });
 });

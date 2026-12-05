@@ -1,60 +1,50 @@
-import React, { useEffect, useRef } from 'react'
+import React, { useRef } from 'react'
 import { KeyRound } from 'lucide-react'
 import type { VaultItem } from '../hooks/useVault'
 
 interface VaultListProps {
   items: VaultItem[]
   selectedId: string | null
-  onSelect: (item: VaultItem) => void
+  onSelect: (item: VaultItem, revealDetails?: boolean) => boolean | void
 }
 
 export function VaultList({ items, selectedId, onSelect }: VaultListProps) {
-  const listRef = useRef<HTMLDivElement>(null)
-  const selectedIndex = items.findIndex((item) => item.id === selectedId)
+  const rowRefs = useRef(new Map<string, HTMLButtonElement>())
 
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      if (!items.length) return
-
-      // Don't intercept arrows if user is typing in an input field
-      const target = e.target as HTMLElement
-      if (target.tagName === 'INPUT' || target.tagName === 'TEXTAREA') {
-        return
-      }
-
-      // Arrow navigation
-      if (e.key === 'ArrowDown') {
-        e.preventDefault()
-        const nextIndex = selectedIndex < items.length - 1 ? selectedIndex + 1 : 0
-        onSelect(items[nextIndex])
-      } else if (e.key === 'ArrowUp') {
-        e.preventDefault()
-        const prevIndex = selectedIndex > 0 ? selectedIndex - 1 : items.length - 1
-        onSelect(items[prevIndex])
-      }
-    }
-
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [items, selectedIndex, onSelect])
+  const handleArrow = (event: React.KeyboardEvent, index: number) => {
+    if (event.altKey || event.ctrlKey || event.metaKey || event.shiftKey) return
+    const direction = event.key === 'ArrowDown' ? 1 : event.key === 'ArrowUp' ? -1 : 0
+    if (!direction) return
+    event.preventDefault()
+    const next = items[(index + direction + items.length) % items.length]
+    if (onSelect(next) !== false) rowRefs.current.get(next.id)?.focus()
+  }
 
   return (
-    <div className="item-list" ref={listRef}>
-      {items.map((item) => (
-        <button
-          key={item.id}
-          className={`item-row${selectedId === item.id ? ' selected' : ''}`}
-          onClick={() => onSelect(item)}
-        >
-          <span className="domain-icon">{item.domain[0]?.toUpperCase()}</span>
-          <span className="item-copy">
-            <strong>{item.domain}</strong>
-            <small>{item.account}</small>
-          </span>
-          <span className="item-length">{item.rules.length}</span>
-          <KeyRound size={15} />
-        </button>
+    <ul className="item-list" role="list" aria-label="Записи хранилища">
+      {items.map((item, index) => (
+        <li key={item.id}>
+          <button
+            ref={(element) => {
+              if (element) rowRefs.current.set(item.id, element)
+              else rowRefs.current.delete(item.id)
+            }}
+            type="button"
+            className={`item-row${selectedId === item.id ? ' selected' : ''}`}
+            aria-pressed={selectedId === item.id}
+            onKeyDown={(event) => handleArrow(event, index)}
+            onClick={(event) => onSelect(item, event.detail > 0)}
+          >
+            <span className="domain-icon" aria-hidden="true">{item.domain[0]?.toUpperCase()}</span>
+            <span className="item-copy">
+              <strong>{item.domain}</strong>
+              <small>{item.account}</small>
+            </span>
+            <span className="item-length">{item.rules.length}</span>
+            <KeyRound size={15} aria-hidden="true" />
+          </button>
+        </li>
       ))}
-    </div>
+    </ul>
   )
 }

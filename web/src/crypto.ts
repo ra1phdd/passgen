@@ -73,6 +73,7 @@ export async function decrypt(
 
 // Vault key derivation from OPAQUE export key
 const currentKDF = { name: 'PBKDF2', hash: 'SHA-256', iterations: 100000, key_length: 256 } as const;
+const MAX_KDF_ITERATIONS = 1_000_000;
 
 export async function deriveVaultKey(exportKey: Uint8Array, salt: Uint8Array, iterations: number = currentKDF.iterations): Promise<Uint8Array> {
   const baseKey = await crypto.subtle.importKey('raw', bufferSource(exportKey), 'PBKDF2', false, ['deriveBits']);
@@ -113,7 +114,7 @@ export interface VaultEnvelope {
 function envelopeKDF(envelope: VaultEnvelope) {
   if (envelope.version === 1) return currentKDF;
   if (envelope.version !== 2 || envelope.kdf?.name !== 'PBKDF2' || envelope.kdf.hash !== 'SHA-256' ||
-      !Number.isInteger(envelope.kdf.iterations) || envelope.kdf.iterations < 100000 || envelope.kdf.key_length !== 256) {
+      !Number.isInteger(envelope.kdf.iterations) || envelope.kdf.iterations < 100000 || envelope.kdf.iterations > MAX_KDF_ITERATIONS || envelope.kdf.key_length !== 256) {
     throw new Error('Unsupported vault envelope KDF');
   }
   return envelope.kdf;
@@ -185,6 +186,9 @@ export async function openVaultEnvelope(
   const derivedKey = await deriveVaultKey(exportKey, salt, kdf.iterations);
 
   const vaultKey = await decrypt(derivedKey, envelope.nonce, envelope.ciphertext, 'passgen-vault-envelope-v1');
+  if (vaultKey.length !== 32) {
+    throw new Error('Invalid vault key length');
+  }
 
   // Derive password key using HKDF from vault key
   const baseKey = await crypto.subtle.importKey('raw', vaultKey as unknown as BufferSource, 'HKDF', false, ['deriveBits']);

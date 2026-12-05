@@ -6,11 +6,14 @@ export interface Invitation {
   created_by: string
   created_at: string
   expires_at: string
+  used: boolean
 }
 
 export interface Session {
   id: string
   user_id: string
+  username: string
+  current: boolean
   created_at: string
   last_seen_at: string
   expires_at: string
@@ -29,6 +32,8 @@ export interface SessionsResponse {
 }
 
 export interface CreateInvitationResponse {
+  id: string
+  expires_at: string
   token: string
 }
 

@@ -51,6 +51,12 @@ export function humanizeError(error: unknown): string {
 
   // Сеть и сервер
   if (normalized.includes('криптографический модуль ещё загружается')) return message
+  if (normalized.includes('origin header') && normalized.includes('configured public origin')) {
+    return 'Origin не совпадает с PASSGEN_PUBLIC_ORIGIN. Проверьте домен, схему и настройки reverse proxy.'
+  }
+  if (normalized.includes('csrf token is missing or invalid')) {
+    return 'CSRF-токен отсутствует или устарел. Обновите страницу и войдите снова.'
+  }
   if (normalized.includes('request rejected')) return 'Запрос отклонён. Обновите страницу и попробуйте снова.'
   if (normalized.includes('rate limit') || normalized.includes('too many requests')) {
     return 'Слишком много попыток. Подождите немного и попробуйте снова.'

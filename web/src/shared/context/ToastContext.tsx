@@ -27,8 +27,8 @@ export function ToastProvider({ children }: { children: React.ReactNode }) {
 
   return (
     <ToastContext.Provider value={toast}>
-      {children}
       <ToastContainer toasts={toast.toasts} onClose={toast.closeToast} />
+      {children}
     </ToastContext.Provider>
   )
 }

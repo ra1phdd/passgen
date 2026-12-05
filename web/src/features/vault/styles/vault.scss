@@ -8,6 +8,7 @@
   align-items: center;
   justify-content: space-between;
   border-bottom: var(--border-width) solid var(--color-border-subtle);
+  gap: var(--space-3);
   background: var(--color-bg);
   position: sticky;
   top: 0;
@@ -15,8 +16,10 @@
 
   .brand {
     display: flex;
+    flex-shrink: 0;
     align-items: center;
     gap: var(--space-3);
+    min-width: 0;
     font-size: var(--text-sm);
     font-weight: var(--font-semibold);
     letter-spacing: 0.02em;
@@ -55,6 +58,28 @@
   display: flex;
   align-items: center;
   gap: var(--space-2);
+  min-width: 0;
+
+  > .icon-button {
+    flex-shrink: 0;
+  }
+
+  .totp-setup-action:disabled {
+    width: auto;
+    gap: var(--space-1);
+    padding-inline: var(--space-1);
+    white-space: nowrap;
+    font-size: var(--text-2xs);
+    opacity: 1;
+  }
+}
+
+.totp-setup-spinner {
+  animation: vault-spin 1s linear infinite;
+}
+
+@keyframes vault-spin {
+  to { transform: rotate(360deg); }
 }
 
 .user-chip {
@@ -65,9 +90,13 @@
   background: transparent;
   text-transform: uppercase;
   letter-spacing: 0.05em;
-  display: inline-flex;
-  height: 28px;
-  align-items: center;
+  display: block;
+  height: var(--height-button-sm);
+  line-height: calc(var(--height-button-sm) - 2 * var(--space-1) - 2 * var(--border-width));
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 /* Intro Section — Vault Door aesthetic */
@@ -85,6 +114,7 @@
 
   > div {
     flex: 1;
+    min-width: 0;
   }
 
   h1 {
@@ -153,10 +183,14 @@
 .item-list {
   display: grid;
   gap: var(--space-1);
+  list-style: none;
+  padding: 0;
+  margin: 0;
 }
 
 .item-row {
   display: grid;
+  width: 100%;
   grid-template-columns: auto 1fr 3rem auto;
   align-items: center;
   gap: var(--space-3);
@@ -232,7 +266,6 @@
     overflow: hidden;
     text-overflow: ellipsis;
     white-space: nowrap;
-    text-transform: uppercase;
     letter-spacing: 0.05em;
   }
 }
@@ -242,6 +275,30 @@
   font-variant-numeric: tabular-nums;
   color: var(--color-text-tertiary);
   text-align: right;
+}
+
+.vault-detail {
+  scroll-margin-top: calc(var(--height-topbar) + var(--space-3));
+}
+
+.vault-filter-notice {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--space-2);
+  margin-bottom: var(--space-3);
+}
+
+.vault-search-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+}
+
+.delete-confirm-modal strong {
+  overflow-wrap: anywhere;
 }
 
 /* Empty States */

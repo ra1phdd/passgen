@@ -10,7 +10,7 @@ form {
 label {
   display: grid;
   gap: var(--space-2);
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
   font-weight: var(--font-medium);
   color: var(--color-text-secondary);
   text-transform: uppercase;
@@ -157,8 +157,9 @@ textarea {
 
 /* Text Button */
 .text-button {
+  min-height: 24px;
   padding: var(--space-1) 0;
-  font-size: var(--text-xs);
+  font-size: var(--text-sm);
   color: var(--color-text-secondary);
   text-transform: uppercase;
   letter-spacing: 0.05em;
@@ -166,6 +167,17 @@ textarea {
 
   &:hover {
     color: var(--color-text);
+  }
+}
+
+@media (pointer: coarse) {
+  .icon-button {
+    width: 2.75rem;
+    height: 2.75rem;
+  }
+
+  .text-button {
+    min-height: 2.75rem;
   }
 }
 
@@ -178,6 +190,7 @@ textarea {
   place-items: center;
   padding: var(--space-5);
   background: rgba(0, 0, 0, 0.85);
+  overscroll-behavior: contain;
 }
 
 /* Modal */
@@ -185,7 +198,9 @@ textarea {
   position: relative;
   width: min(100%, 28rem);
   max-height: min(48rem, 90vh);
+  max-height: min(48rem, calc(100dvh - 2 * var(--space-5)));
   overflow: auto;
+  overscroll-behavior: contain;
   padding: var(--space-6);
   border: var(--border-width-emphasis) solid var(--color-border);
   border-radius: var(--radius-md);
@@ -208,6 +223,54 @@ textarea {
   position: absolute;
   top: var(--space-3);
   right: var(--space-3);
+}
+
+.modal:has(.modal-heading) {
+  scroll-padding-block-start: 4rem;
+}
+
+.modal-heading {
+  position: sticky;
+  top: 0;
+  z-index: 1;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: var(--space-3);
+  padding-block-end: var(--space-2);
+  background: var(--color-surface);
+
+  h2 {
+    margin-bottom: 0;
+    min-width: 0;
+    overflow-wrap: anywhere;
+  }
+
+  .modal-close {
+    position: static;
+    flex-shrink: 0;
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .button,
+  .primary,
+  .secondary,
+  .ghost,
+  .icon-button,
+  .text-button,
+  input:not([type='checkbox']),
+  select,
+  textarea {
+    transition: none;
+  }
+
+  .primary:hover:not(:disabled),
+  .primary:active:not(:disabled),
+  .icon-button:hover,
+  .icon-button:active {
+    transform: none;
+  }
 }
 
 /* Error Message */
@@ -237,6 +300,10 @@ textarea {
     display: flex;
     align-items: center;
     gap: var(--space-2);
+  }
+
+  .error {
+    color: #ff746d;
   }
 
   svg {

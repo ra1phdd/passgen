@@ -13,7 +13,7 @@ SQLite contains:
 - usernames, random user IDs, roles, active/blocked status, and timestamps;
 - OPAQUE registration records and credential identifiers;
 - encrypted vault envelopes and encrypted vault-item ciphertexts;
-- hashes of session tokens, CSRF tokens, invitations, setup tokens, and backup codes;
+- hashes of session tokens, CSRF tokens, invitations, and backup codes;
 - TOTP secrets encrypted with the server-only TOTP encryption key;
 - technical audit events.
 
@@ -34,7 +34,7 @@ OPAQUE provides password-authenticated key exchange without sending the master p
 
 The composition root applies in-memory IP rate limits to authentication and administrator routes. They are intentionally process-local; a multi-instance deployment needs a shared limiter or an upstream gateway policy.
 
-The first administrator is created with a one-time setup token generated at startup and logged once. The setup token is hashed in SQLite, expires, and is deleted after successful setup. Further users require one-time invitations created by an administrator.
+The first administrator is created with a one-time setup token generated in process memory at startup and emitted once to the configured operator log. It is not stored in SQLite; it expires and is cleared from memory after the administrator session is created. A restart before setup generates a fresh token. Further users require one-time invitations created by an administrator.
 
 TOTP is required for administrators and optional for regular users. Backup codes are generated once, displayed to the user, and stored only as hashes. There is intentionally no recovery channel.
 

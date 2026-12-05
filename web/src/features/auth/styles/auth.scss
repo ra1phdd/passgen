@@ -28,6 +28,23 @@
   > .text-button {
     margin-top: var(--space-4);
   }
+
+  .field-hint,
+  .field-error {
+    display: block;
+    font-size: var(--text-sm);
+    font-weight: normal;
+    letter-spacing: normal;
+    text-transform: none;
+  }
+
+  .field-hint {
+    color: var(--color-text-secondary);
+  }
+
+  .field-error {
+    color: var(--color-danger);
+  }
 }
 
 /* Brand in auth card */

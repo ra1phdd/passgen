@@ -18,6 +18,20 @@ const UNLOCK_DB = 'passgen-session';
 const UNLOCK_STORE = 'unlock';
 const UNLOCK_ID = 'current';
 
+export const SESSION_CLEAR_STORAGE_KEY = 'passgen-session-clear';
+
+export function isSessionClearEvent(event: Pick<StorageEvent, 'key' | 'newValue'>): boolean {
+  return event.key === SESSION_CLEAR_STORAGE_KEY && event.newValue !== null;
+}
+
+export function notifySessionCleared(): void {
+  try {
+    localStorage.setItem(SESSION_CLEAR_STORAGE_KEY, String(Date.now()));
+  } catch {
+    // Storage may be unavailable; the current tab still clears locally.
+  }
+}
+
 function openUnlockDB(): Promise<IDBDatabase> {
   return new Promise((resolve, reject) => {
     if (!('indexedDB' in globalThis)) {

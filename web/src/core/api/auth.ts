@@ -28,14 +28,12 @@ export interface LoginFinishResponse {
   csrf_token: string
   requires_totp?: boolean
   challenge?: string
-  exportKey?: string
   envelope?: string
 }
 
 export interface TotpVerifyResponse {
   user: User
   csrf_token: string
-  exportKey?: string
   envelope?: string
 }
 
@@ -44,8 +42,8 @@ export interface SetupStatusResponse {
 }
 
 export const authAPI = {
-  async me(): Promise<{ user: User }> {
-    return api('/api/me')
+  async me(options?: { notifyUnauthorized?: boolean }): Promise<{ user: User }> {
+    return api('/api/me', {}, options)
   },
 
   async setupStatus(): Promise<SetupStatusResponse> {
@@ -84,7 +82,7 @@ export const authAPI = {
     return api('/api/auth/login/start', {
       method: 'POST',
       body: JSON.stringify(params),
-    })
+    }, { notifyUnauthorized: false })
   },
 
   async loginFinish(params: {
@@ -94,7 +92,7 @@ export const authAPI = {
     return api('/api/auth/login/finish', {
       method: 'POST',
       body: JSON.stringify(params),
-    })
+    }, { notifyUnauthorized: false })
   },
 
   async totpVerify(params: {
@@ -105,7 +103,7 @@ export const authAPI = {
       method: 'POST',
       headers: { 'X-Csrf-Token': csrfToken },
       body: JSON.stringify(params),
-    })
+    }, { notifyUnauthorized: false })
   },
 
   async logout(csrfToken: string): Promise<void> {

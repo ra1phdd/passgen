@@ -1,0 +1,104 @@
+/* OTP Input Component */
+
+.otp-input-container {
+  display: flex;
+  gap: var(--space-2);
+  justify-content: center;
+  align-items: center;
+}
+
+.otp-input {
+  width: 13rem;
+  height: 3.5rem;
+  padding: 0 0.5rem;
+  font-size: var(--text-2xl);
+  font-weight: var(--font-semibold);
+  text-align: center;
+  letter-spacing: 0.45em;
+  text-indent: 0.45em;
+  color: var(--color-text);
+  background: var(--color-bg);
+  border: var(--border-width-emphasis) solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+  transition: border-color var(--duration-fast) var(--ease),
+              box-shadow var(--duration-fast) var(--ease),
+              transform var(--duration-fast) var(--ease);
+
+  &:hover:not(:disabled) {
+    border-color: var(--color-border);
+  }
+
+  &:focus {
+    outline: none;
+    border-color: var(--color-accent);
+    box-shadow: 0 0 0 3px var(--color-accent-subtle);
+    transform: scale(1.05);
+  }
+
+  &.otp-input-filled {
+    border-color: var(--color-accent);
+    color: var(--color-accent);
+  }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  /* Remove spinner buttons */
+  &::-webkit-outer-spin-button,
+  &::-webkit-inner-spin-button {
+    -webkit-appearance: none;
+    margin: 0;
+  }
+
+  /* Firefox */
+  &[type='number'] {
+    -moz-appearance: textfield;
+  }
+}
+
+/* Animation for filled state */
+@keyframes otp-digit-pop {
+  0% {
+    transform: scale(1);
+  }
+  50% {
+    transform: scale(1.1);
+  }
+  100% {
+    transform: scale(1);
+  }
+}
+
+.otp-input-filled {
+  animation: otp-digit-pop 0.2s var(--ease);
+}
+
+/* Responsive sizing */
+@media (max-width: 480px) {
+  .otp-input {
+    width: 11rem;
+    height: 3rem;
+    font-size: var(--text-xl);
+  }
+
+  .otp-input-container {
+    gap: var(--space-1);
+  }
+}
+
+/* Reduced motion */
+@media (prefers-reduced-motion: reduce) {
+  .otp-input {
+    transition: none;
+  }
+
+  .otp-input-filled {
+    animation: none;
+  }
+
+  .otp-input:focus {
+    transform: none;
+  }
+}

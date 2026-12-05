@@ -24,7 +24,7 @@ function getBasePath() {
 
 const BASE_PATH = getBasePath()
 
-export async function api(path: string, init: RequestInit = {}) {
+export async function api(path: string, init: RequestInit = {}, { notifyUnauthorized = true } = {}) {
   const fullPath = BASE_PATH + path
   const headers = new Headers(init.headers)
   headers.set('Content-Type', 'application/json')
@@ -36,16 +36,15 @@ export async function api(path: string, init: RequestInit = {}) {
   }
 
   const response = await fetch(fullPath, { ...init, credentials: 'include', headers })
-  const data = response.status === 204 ? null : await response.json()
-
   if (!response.ok) {
-    if (response.status === 401) unauthorizedHandler?.()
-    const error = new Error(data?.error || 'Не удалось выполнить запрос') as ApiError
+    const data = await response.json().catch(() => null)
+    if (response.status === 401 && notifyUnauthorized) unauthorizedHandler?.()
+    const error = new Error(data?.error || `HTTP ${response.status}`) as ApiError
     error.status = response.status
     throw error
   }
 
-  return data
+  return response.status === 204 ? null : response.json()
 }
 
 export { getCookieValue, BASE_PATH }
