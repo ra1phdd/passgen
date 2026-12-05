@@ -2,8 +2,13 @@ package sqlite
 
 import (
 	"context"
+	"errors"
+	"path/filepath"
+	"slices"
 	"testing"
 	"time"
+
+	"github.com/pressly/goose/v3"
 )
 
 func TestRepositoryStoresOpaqueVaultItemsPerUser(t *testing.T) {
@@ -61,6 +66,105 @@ func TestRepositoryConsumesBackupCodeOnce(t *testing.T) {
 	consumed, err = repo.ConsumeBackupCode(ctx, "user-a", []byte("hash-a"))
 	if err != nil || consumed {
 		t.Fatalf("ConsumeBackupCode() second = %v, %v; want false, nil", consumed, err)
+	}
+}
+
+func TestRepositoryEnforcesVaultQuota(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "vault.db")
+	repo, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = repo.Close() })
+	// Seed the previous schema and verify that the quota applies after upgrading it.
+	gooseMigrationMu.Lock()
+	err = goose.DownToContext(ctx, repo.db, "migrations", 1)
+	gooseMigrationMu.Unlock()
+	if err != nil {
+		t.Fatalf("load previous schema: %v", err)
+	}
+	for _, name := range []string{"alice", "bob"} {
+		user := User{ID: name, Username: name, Role: "user", Status: "active", OpaqueRecord: []byte("record"), CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: false}
+		if err := repo.CreateUser(ctx, user); err != nil {
+			t.Fatalf("CreateUser(%s): %v", name, err)
+		}
+	}
+	if _, err := repo.db.ExecContext(ctx, `WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i < 10000)
+INSERT INTO vault_items (id, user_id, nonce, ciphertext, created_at, updated_at)
+SELECT 'item-' || i, 'alice', x'00', x'01', datetime('now'), datetime('now') FROM n`); err != nil {
+		t.Fatalf("seed full vault: %v", err)
+	}
+	if err := repo.migrate(ctx); err != nil {
+		t.Fatalf("upgrade existing vault: %v", err)
+	}
+	item := Item{ID: "new-item", Nonce: []byte("nonce"), Ciphertext: []byte("ciphertext"), Version: 1}
+	if err := repo.Put(ctx, "alice", item); !errors.Is(err, ErrVaultFull) {
+		t.Fatalf("Put in a full vault: got %v, want ErrVaultFull", err)
+	}
+	if err := repo.Put(ctx, "bob", item); err != nil {
+		t.Fatalf("Put in a different vault: %v", err)
+	}
+	if err := repo.Put(ctx, "alice", item); !errors.Is(err, ErrVaultFull) {
+		t.Fatalf("Put with another owner's ID at quota: got %v, want ErrVaultFull", err)
+	}
+	item.ID = "item-1"
+	if err := repo.Put(ctx, "bob", item); err != nil {
+		t.Fatalf("Put with another owner's ID should remain a no-op: %v", err)
+	}
+	items, err := repo.List(ctx, "alice")
+	if err != nil || len(items) != 10000 {
+		t.Fatalf("full vault after foreign Put: count = %d, err = %v", len(items), err)
+	}
+	index := slices.IndexFunc(items, func(stored Item) bool { return stored.ID == item.ID })
+	if index < 0 || string(items[index].Ciphertext) != "\x01" {
+		t.Fatal("foreign Put changed the existing item")
+	}
+	item.Ciphertext = []byte("updated")
+	if err := repo.Put(ctx, "alice", item); err != nil {
+		t.Fatalf("Put should update an existing item in a full vault: %v", err)
+	}
+	items, err = repo.List(ctx, "alice")
+	if err != nil {
+		t.Fatalf("List: %v", err)
+	}
+	if len(items) != 10000 {
+		t.Fatalf("full vault after update: item count = %d", len(items))
+	}
+	index = slices.IndexFunc(items, func(stored Item) bool { return stored.ID == item.ID })
+	if index < 0 || string(items[index].Ciphertext) != string(item.Ciphertext) {
+		t.Fatal("existing item was not updated")
+	}
+	other, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = other.Close() })
+	if err := repo.Delete(ctx, "alice", "item-2"); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	start := make(chan struct{})
+	results := make(chan error, 2)
+	for i, store := range []*Repository{repo, other} {
+		candidate := item
+		candidate.ID = []string{"candidate-a", "candidate-b"}[i]
+		go func() {
+			<-start
+			results <- store.Put(ctx, "alice", candidate)
+		}()
+	}
+	close(start)
+	first, second := <-results, <-results
+	if first != nil {
+		first, second = second, first
+	}
+	if first != nil || !errors.Is(second, ErrVaultFull) {
+		t.Fatalf("concurrent Put: got %v and %v, want one success and one ErrVaultFull", first, second)
+	}
+	items, err = other.List(ctx, "alice")
+	if err != nil || len(items) != 10000 {
+		t.Fatalf("vault after concurrent Put: count = %d, err = %v", len(items), err)
 	}
 }
 

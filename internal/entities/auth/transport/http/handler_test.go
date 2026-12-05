@@ -38,6 +38,182 @@ type noopAuditMock struct{}
 
 func (noopAuditMock) Log(context.Context, string, string, string) {}
 
+type adminAuthMock struct{ loginFinishAuthMock }
+
+func (adminAuthMock) ValidateSession(context.Context, string) (sqlite.User, sqlite.Session, error) {
+	return sqlite.User{ID: "admin-1", Username: "admin", Role: "admin", Status: "active", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: true}, sqlite.Session{ID: "session-1", TokenHash: nil, CSRFHash: nil, UserID: "admin-1", CreatedAt: time.Time{}, LastSeenAt: time.Time{}, ExpiresAt: time.Time{}}, nil
+}
+
+type blockStoreMock struct {
+	status string
+}
+
+func (s *blockStoreMock) CountUsers(context.Context) (int, error)                   { return 0, nil }
+func (s *blockStoreMock) CreateInvitation(context.Context, sqlite.Invitation) error { return nil }
+func (s *blockStoreMock) ListUsers(context.Context) ([]sqlite.User, error)          { return nil, nil }
+func (s *blockStoreMock) SetUserStatus(_ context.Context, _, status string) error {
+	s.status = status
+	return nil
+}
+func (s *blockStoreMock) DeleteUser(context.Context, string) error                   { return nil }
+func (s *blockStoreMock) RevokeSession(context.Context, string) error                { return nil }
+func (s *blockStoreMock) SetTOTP(context.Context, string, []byte, bool) error        { return nil }
+func (s *blockStoreMock) ReplaceBackupCodes(context.Context, string, [][]byte) error { return nil }
+func (s *blockStoreMock) ConsumeBackupCode(context.Context, string, []byte) (bool, error) {
+	return false, nil
+}
+func (s *blockStoreMock) FindUserByID(context.Context, string) (sqlite.User, error) {
+	return sqlite.User{ID: "", Username: "", Role: "", Status: "", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: false}, nil
+}
+
+func TestSetBlockedRejectsInvalidValue(t *testing.T) {
+	t.Parallel()
+	store := &blockStoreMock{status: ""}
+	handler := New(adminAuthMock{loginFinishAuthMock: loginFinishAuthMock{}}, store, nil, noopAuditMock{}, Config{PublicOrigin: "https://passgen.example", SessionIdle: time.Minute, SessionAbsolute: time.Hour, InviteTTL: time.Hour, CookieSecure: false, TLSEnabled: false})
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/admin/users/user-1/block?value=unexpected", nil)
+	response := httptest.NewRecorder()
+
+	handler.setBlocked(response, request)
+
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusBadRequest)
+	}
+	if store.status != "" {
+		t.Fatalf("status update = %q, want no update", store.status)
+	}
+}
+
+func adminTestConfig() Config {
+	return Config{PublicOrigin: "https://passgen.example", SessionIdle: time.Minute, SessionAbsolute: time.Hour, InviteTTL: time.Hour, CookieSecure: false, TLSEnabled: false}
+}
+
+func TestAdminCannotBlockOwnAccount(t *testing.T) {
+	t.Parallel()
+	store := &blockStoreMock{status: ""}
+	handler := New(adminAuthMock{loginFinishAuthMock: loginFinishAuthMock{}}, store, nil, noopAuditMock{}, adminTestConfig())
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/admin/users/admin-1/block?value=true", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusBadRequest || store.status != "" {
+		t.Fatalf("status = %d, stored status = %q; want rejection without update", response.Code, store.status)
+	}
+}
+
+func TestAdminInvitationLifecycleReturnsPublicIDAndUsedStatus(t *testing.T) {
+	t.Parallel()
+	store, err := sqlite.Open(":memory:")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		if err := store.Close(); err != nil {
+			t.Error(err)
+		}
+	})
+	ctx := t.Context()
+	if err := store.CreateUser(ctx, sqlite.User{ID: "admin-1", Username: "admin", Role: "admin", Status: "active", OpaqueRecord: []byte("opaque"), CredentialID: []byte("credential"), VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: true}); err != nil {
+		t.Fatal(err)
+	}
+	handler := New(adminAuthMock{loginFinishAuthMock: loginFinishAuthMock{}}, store, nil, noopAuditMock{}, adminTestConfig())
+
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/admin/invitations", nil))
+	var created struct {
+		ID    string `json:"id"`
+		Token string `json:"token"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &created); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusCreated || created.ID == "" || created.Token == "" {
+		t.Errorf("create status = %d, public ID present = %t, one-time code present = %t", response.Code, created.ID != "", created.Token != "")
+	}
+	if err := store.ConsumeInvitation(ctx, service.HashToken(created.Token), time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	response = httptest.NewRecorder()
+	handler.ServeHTTP(response, httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/admin/invitations", nil))
+	var listed struct {
+		Invitations []struct {
+			ID   string `json:"id"`
+			Used bool   `json:"used"`
+		} `json:"invitations"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || len(listed.Invitations) != 1 || !listed.Invitations[0].Used || listed.Invitations[0].ID != created.ID {
+		t.Errorf("list status = %d; expected one used invitation with the issued public ID", response.Code)
+	}
+	if strings.Contains(response.Body.String(), `"token`) || created.Token != "" && strings.Contains(response.Body.String(), created.Token) {
+		t.Error("list leaked invitation credentials")
+	}
+}
+
+type sessionListStoreMock struct{ blockStoreMock }
+
+func (sessionListStoreMock) ListSessions(context.Context) ([]sqlite.Session, error) {
+	return []sqlite.Session{
+		{ID: "session-1", UserID: "admin-1", TokenHash: nil, CSRFHash: nil, CreatedAt: time.Time{}, LastSeenAt: time.Time{}, ExpiresAt: time.Time{}},
+		{ID: "other-session", UserID: "admin-1", TokenHash: nil, CSRFHash: nil, CreatedAt: time.Time{}, LastSeenAt: time.Time{}, ExpiresAt: time.Time{}},
+		{ID: "member-session", UserID: "member-1", TokenHash: nil, CSRFHash: nil, CreatedAt: time.Time{}, LastSeenAt: time.Time{}, ExpiresAt: time.Time{}},
+	}, nil
+}
+
+func (sessionListStoreMock) ListUsers(context.Context) ([]sqlite.User, error) {
+	return []sqlite.User{
+		{ID: "admin-1", Username: "admin", Role: "admin", Status: "active", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: true},
+		{ID: "member-1", Username: "member", Role: "user", Status: "active", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: false},
+	}, nil
+}
+
+func TestAdminSessionListIdentifiesExactSessionAndOwner(t *testing.T) {
+	t.Parallel()
+	store := &sessionListStoreMock{status: ""}
+	handler := New(adminAuthMock{loginFinishAuthMock: loginFinishAuthMock{}}, store, nil, noopAuditMock{}, adminTestConfig())
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/admin/sessions", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	var listed struct {
+		Sessions []struct {
+			ID       string `json:"id"`
+			Username string `json:"username"`
+			Current  *bool  `json:"current"`
+		} `json:"sessions"`
+	}
+	if err := json.Unmarshal(response.Body.Bytes(), &listed); err != nil {
+		t.Fatal(err)
+	}
+	if response.Code != http.StatusOK || len(listed.Sessions) != 3 {
+		t.Fatalf("status %d, rows %d, want 200 with three sessions", response.Code, len(listed.Sessions))
+	}
+	for _, session := range listed.Sessions {
+		username := "admin"
+		if session.ID == "member-session" {
+			username = "member"
+		}
+		if session.Username != username || session.Current == nil || *session.Current != (session.ID == "session-1") {
+			t.Errorf("unexpected owner/current marker for %s", session.ID)
+		}
+	}
+}
+
+func TestDecodeJSONRejectsTrailingValues(t *testing.T) {
+	t.Parallel()
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/test", strings.NewReader(`{"value":"ok"} {"value":"unexpected"}`))
+	response := httptest.NewRecorder()
+	var payload struct {
+		Value string `json:"value"`
+	}
+
+	if decodeJSON(response, request, &payload) {
+		t.Fatal("decodeJSON accepted trailing JSON values")
+	}
+	if response.Code != http.StatusBadRequest {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusBadRequest)
+	}
+}
+
 func TestAdminInvitationDTOUsesPublicSnakeCaseMetadata(t *testing.T) {
 	t.Parallel()
 	invitation := sqlite.Invitation{
@@ -48,7 +224,7 @@ func TestAdminInvitationDTOUsesPublicSnakeCaseMetadata(t *testing.T) {
 		ExpiresAt: time.Unix(2, 0).UTC(),
 	}
 
-	payload, err := json.Marshal(adminInvitation(invitation))
+	payload, err := json.Marshal(adminInvitation(invitation, false))
 	if err != nil {
 		t.Fatalf("json.Marshal() error = %v", err)
 	}
@@ -79,7 +255,7 @@ func TestAdminSessionDTOUsesPublicSnakeCaseMetadata(t *testing.T) {
 		ExpiresAt:  time.Unix(3, 0).UTC(),
 	}
 
-	payload, err := json.Marshal(adminSession(session))
+	payload, err := json.Marshal(adminSession(session, "member", false))
 	if err != nil {
 		t.Fatalf("json.Marshal() error = %v", err)
 	}
@@ -153,6 +329,79 @@ func TestMiddlewareRequiresSameOriginForPublicMutations(t *testing.T) {
 	handler.Middleware(next).ServeHTTP(response, request)
 	if response.Code != http.StatusForbidden {
 		t.Fatalf("wrong Origin status = %d, want %d", response.Code, http.StatusForbidden)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode error response: %v", err)
+	}
+	if payload["code"] != "origin_mismatch" || !strings.Contains(payload["error"], "Origin") {
+		t.Fatalf("error response = %#v, want actionable origin diagnostic", payload)
+	}
+}
+
+func TestMiddlewareReportsCSRFFailureSeparately(t *testing.T) {
+	t.Parallel()
+	handler := &Handler{auth: loginFinishAuthMock{}, store: nil, totp: nil, audit: nil, cfg: Config{PublicOrigin: "https://passgen.example", SessionIdle: 0, SessionAbsolute: 0, InviteTTL: 0, CookieSecure: false, TLSEnabled: false}, mux: http.NewServeMux()}
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "https://passgen.example/api/auth/logout", nil)
+	request.Header.Set("Origin", "https://passgen.example")
+	response := httptest.NewRecorder()
+	handler.Middleware(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})).ServeHTTP(response, request)
+
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("status = %d, want %d", response.Code, http.StatusForbidden)
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode error response: %v", err)
+	}
+	if payload["code"] != "csrf_invalid" || !strings.Contains(payload["error"], "CSRF") {
+		t.Fatalf("error response = %#v, want actionable CSRF diagnostic", payload)
+	}
+}
+
+func TestWriteErrorReturnsStableDebugCode(t *testing.T) {
+	t.Parallel()
+	response := httptest.NewRecorder()
+	writeError(response, http.StatusBadRequest, "invalid request")
+
+	var payload map[string]string
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode error response: %v", err)
+	}
+	if payload["error"] != "invalid request" || payload["code"] != "invalid_request" {
+		t.Fatalf("error response = %#v, want error and stable code", payload)
+	}
+}
+
+func TestUnknownAPIPathReturnsStructuredError(t *testing.T) {
+	t.Parallel()
+	handler := New(loginFinishAuthMock{}, nil, nil, noopAuditMock{}, Config{PublicOrigin: "https://passgen.example", SessionIdle: time.Minute, SessionAbsolute: time.Hour, InviteTTL: time.Hour, CookieSecure: false, TLSEnabled: false})
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodGet, "/api/unknown", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	var payload map[string]string
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode error response: %v", err)
+	}
+	if response.Code != http.StatusNotFound || payload["code"] != "route_not_found" {
+		t.Fatalf("response = %d %#v, want structured route_not_found", response.Code, payload)
+	}
+}
+
+func TestUnsupportedMethodReturnsStructuredError(t *testing.T) {
+	t.Parallel()
+	handler := New(loginFinishAuthMock{}, nil, nil, noopAuditMock{}, Config{PublicOrigin: "https://passgen.example", SessionIdle: time.Minute, SessionAbsolute: time.Hour, InviteTTL: time.Hour, CookieSecure: false, TLSEnabled: false})
+	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/health", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+
+	var payload map[string]string
+	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode error response: %v", err)
+	}
+	if response.Code != http.StatusMethodNotAllowed || payload["code"] != "method_not_allowed" || response.Header().Get("Allow") != "GET, HEAD" {
+		t.Fatalf("response = %d %#v (Allow: %q), want structured 405 and GET, HEAD", response.Code, payload, response.Header().Get("Allow"))
 	}
 }
 

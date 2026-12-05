@@ -5,6 +5,7 @@ import (
 	"crypto/rand"
 	"encoding/base64"
 	"encoding/json"
+	"io"
 	"net/http"
 	"strconv"
 	"strings"
@@ -57,22 +58,25 @@ type adminInvitationDTO struct {
 	CreatedBy string    `json:"created_by"`
 	CreatedAt time.Time `json:"created_at"`
 	ExpiresAt time.Time `json:"expires_at"`
+	Used      bool      `json:"used"`
 }
 
 type adminSessionDTO struct {
 	ID         string    `json:"id"`
 	UserID     string    `json:"user_id"`
+	Username   string    `json:"username"`
+	Current    bool      `json:"current"`
 	CreatedAt  time.Time `json:"created_at"`
 	LastSeenAt time.Time `json:"last_seen_at"`
 	ExpiresAt  time.Time `json:"expires_at"`
 }
 
-func adminInvitation(invitation sqlite.Invitation) adminInvitationDTO {
-	return adminInvitationDTO{ID: invitation.ID, CreatedBy: invitation.CreatedBy, CreatedAt: invitation.CreatedAt, ExpiresAt: invitation.ExpiresAt}
+func adminInvitation(invitation sqlite.Invitation, used bool) adminInvitationDTO {
+	return adminInvitationDTO{ID: invitation.ID, CreatedBy: invitation.CreatedBy, CreatedAt: invitation.CreatedAt, ExpiresAt: invitation.ExpiresAt, Used: used}
 }
 
-func adminSession(session sqlite.Session) adminSessionDTO {
-	return adminSessionDTO{ID: session.ID, UserID: session.UserID, CreatedAt: session.CreatedAt, LastSeenAt: session.LastSeenAt, ExpiresAt: session.ExpiresAt}
+func adminSession(session sqlite.Session, username string, current bool) adminSessionDTO {
+	return adminSessionDTO{ID: session.ID, UserID: session.UserID, Username: username, Current: current, CreatedAt: session.CreatedAt, LastSeenAt: session.LastSeenAt, ExpiresAt: session.ExpiresAt}
 }
 
 type Handler struct {
@@ -110,10 +114,43 @@ func New(auth AuthService, store Store, totpService *security.TOTPService, audit
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if !strings.HasPrefix(r.URL.Path, "/api/") {
-		http.NotFound(w, r)
+		writeErrorCode(w, http.StatusNotFound, "route_not_found", "No API endpoint matches the requested path; check the URL")
+		return
+	}
+	if fallback, pattern := h.mux.Handler(r); pattern == "" {
+		// Let ServeMux determine supported methods and populate Allow. Only
+		// replace the default body when no registered handler handles the URL.
+		candidate := &apiFallbackWriter{ResponseWriter: w, structured: false}
+		fallback.ServeHTTP(candidate, r)
 		return
 	}
 	h.mux.ServeHTTP(w, r)
+}
+
+type apiFallbackWriter struct {
+	http.ResponseWriter
+
+	structured bool
+}
+
+func (w *apiFallbackWriter) WriteHeader(status int) {
+	switch status {
+	case http.StatusNotFound:
+		w.structured = true
+		writeErrorCode(w.ResponseWriter, status, "route_not_found", "No API endpoint matches the requested path; check the URL")
+	case http.StatusMethodNotAllowed:
+		w.structured = true
+		writeErrorCode(w.ResponseWriter, status, "method_not_allowed", "The HTTP method is not supported for this endpoint; check the Allow header")
+	default:
+		w.ResponseWriter.WriteHeader(status)
+	}
+}
+
+func (w *apiFallbackWriter) Write(body []byte) (int, error) {
+	if w.structured {
+		return len(body), nil
+	}
+	return w.ResponseWriter.Write(body)
 }
 
 func (h *Handler) Middleware(next http.Handler) http.Handler {
@@ -125,18 +162,22 @@ func (h *Handler) Middleware(next http.Handler) http.Handler {
 		}
 		publicMutation := strings.HasPrefix(r.URL.Path, "/api/auth/login/") || strings.HasPrefix(r.URL.Path, "/api/auth/register/") || strings.HasPrefix(r.URL.Path, "/api/setup/")
 		if !publicMutation && r.Method != http.MethodGet && r.Method != http.MethodHead {
+			if r.Header.Get("Origin") != h.cfg.PublicOrigin {
+				writeErrorCode(w, http.StatusForbidden, "origin_mismatch", "Origin header is missing or does not match the configured public origin")
+				return
+			}
 			csrf := r.Header.Get("X-Csrf-Token")
 			validCSRF := csrf != "" && csrf == cookieValue(r, "csrf")
 			if r.URL.Path != "/api/auth/totp/verify" {
 				_, session, err := h.auth.ValidateSession(r.Context(), cookieValue(r, "session"))
 				validCSRF = validCSRF && err == nil && service.ValidateCSRF(session, csrf)
 			}
-			if r.Header.Get("Origin") != h.cfg.PublicOrigin || !validCSRF {
-				writeError(w, http.StatusForbidden, "request rejected heh")
+			if !validCSRF {
+				writeErrorCode(w, http.StatusForbidden, "csrf_invalid", "CSRF token is missing or invalid; reload the page and sign in again")
 				return
 			}
 		} else if publicMutation && r.Method != http.MethodGet && r.Method != http.MethodHead && r.Header.Get("Origin") != h.cfg.PublicOrigin {
-			writeError(w, http.StatusForbidden, "request rejected")
+			writeErrorCode(w, http.StatusForbidden, "origin_mismatch", "Origin header is missing or does not match the configured public origin")
 			return
 		}
 		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
@@ -452,7 +493,7 @@ func (h *Handler) createInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	h.audit.Log(r.Context(), user.ID, "invitation_create", "success")
-	writeJSON(w, http.StatusCreated, map[string]any{"token": token.Value, "expires_at": invitation.ExpiresAt})
+	writeJSON(w, http.StatusCreated, map[string]any{"id": invitation.ID, "token": token.Value, "expires_at": invitation.ExpiresAt})
 }
 
 func (h *Handler) setBlocked(w http.ResponseWriter, r *http.Request) {
@@ -460,7 +501,12 @@ func (h *Handler) setBlocked(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	blocked := r.URL.Query().Get("value") == "true"
+	value := r.URL.Query().Get("value")
+	if value != "true" && value != "false" {
+		writeError(w, http.StatusBadRequest, "invalid block status")
+		return
+	}
+	blocked := value == "true"
 	status := "active"
 	action := "user_unblock"
 	if blocked {
@@ -468,6 +514,10 @@ func (h *Handler) setBlocked(w http.ResponseWriter, r *http.Request) {
 		action = "user_block"
 	}
 	targetID := r.PathValue("id")
+	if blocked && targetID == admin.ID {
+		writeError(w, http.StatusBadRequest, "cannot block your own administrator account")
+		return
+	}
 	store, ok := h.store.(interface {
 		SetUserStatus(ctx context.Context, userID, status string) error
 	})
@@ -541,7 +591,7 @@ func (h *Handler) listInvitations(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	store, ok := h.store.(interface {
-		ListInvitations(ctx context.Context) ([]sqlite.Invitation, error)
+		ListInvitations(ctx context.Context) ([]sqlite.ListedInvitation, error)
 	})
 	if !ok {
 		writeError(w, http.StatusInternalServerError, "service unavailable")
@@ -554,13 +604,13 @@ func (h *Handler) listInvitations(w http.ResponseWriter, r *http.Request) {
 	}
 	response := make([]adminInvitationDTO, 0, len(invitations))
 	for _, invitation := range invitations {
-		response = append(response, adminInvitation(invitation))
+		response = append(response, adminInvitation(invitation.Invitation, invitation.Used))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"invitations": response})
 }
 
 func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request) {
-	_, ok := h.requireAdmin(w, r)
+	_, current, ok := h.requireAdminSession(w, r)
 	if !ok {
 		return
 	}
@@ -576,9 +626,18 @@ func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusInternalServerError, "cannot list sessions")
 		return
 	}
+	users, err := h.store.ListUsers(r.Context())
+	if err != nil {
+		writeError(w, http.StatusInternalServerError, "cannot list session owners")
+		return
+	}
+	names := make(map[string]string, len(users))
+	for _, user := range users {
+		names[user.ID] = user.Username
+	}
 	response := make([]adminSessionDTO, 0, len(sessions))
 	for _, session := range sessions {
-		response = append(response, adminSession(session))
+		response = append(response, adminSession(session, names[session.UserID], session.ID == current.ID))
 	}
 	writeJSON(w, http.StatusOK, map[string]any{"sessions": response})
 }
@@ -594,19 +653,25 @@ func (h *Handler) requireUser(w http.ResponseWriter, r *http.Request) (sqlite.Us
 }
 
 func (h *Handler) requireAdmin(w http.ResponseWriter, r *http.Request) (sqlite.User, bool) {
-	user, ok := h.requireUser(w, r)
-	if !ok {
-		return user, false
+	user, _, ok := h.requireAdminSession(w, r)
+	return user, ok
+}
+
+func (h *Handler) requireAdminSession(w http.ResponseWriter, r *http.Request) (sqlite.User, sqlite.Session, bool) {
+	user, session, err := h.auth.ValidateSession(r.Context(), cookieValue(r, "session"))
+	if err != nil {
+		writeError(w, http.StatusUnauthorized, "sign in required")
+		return user, session, false
 	}
 	if user.Role != "admin" {
 		writeError(w, http.StatusForbidden, "administrator access required")
-		return user, false
+		return user, session, false
 	}
 	if !user.TOTPEnabled {
 		writeError(w, http.StatusForbidden, "administrator two-factor setup required")
-		return user, false
+		return user, session, false
 	}
-	return user, true
+	return user, session, true
 }
 
 func (h *Handler) setSession(w http.ResponseWriter, session service.SessionResult) {
@@ -657,6 +722,11 @@ func decodeJSON(w http.ResponseWriter, r *http.Request, target any) bool {
 		writeError(w, http.StatusBadRequest, "invalid request")
 		return false
 	}
+	var trailing any
+	if err := decoder.Decode(&trailing); err != io.EOF {
+		writeError(w, http.StatusBadRequest, "invalid request")
+		return false
+	}
 	return true
 }
 
@@ -669,7 +739,40 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {
-	writeJSON(w, status, map[string]string{"error": message})
+	writeJSON(w, status, map[string]string{"error": message, "code": debugErrorCode(message)})
+}
+
+func writeErrorCode(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]string{"error": message, "code": code})
+}
+
+func debugErrorCode(message string) string {
+	switch strings.ToLower(message) {
+	case "неверный логин или пароль":
+		return "invalid_credentials"
+	case "код введён неверно":
+		return "invalid_totp"
+	}
+
+	var code strings.Builder
+	lastUnderscore := false
+	for _, char := range strings.ToLower(message) {
+		if char >= 'a' && char <= 'z' || char >= '0' && char <= '9' {
+			code.WriteRune(char)
+			lastUnderscore = false
+		} else if code.Len() > 0 && !lastUnderscore {
+			code.WriteByte('_')
+			lastUnderscore = true
+		}
+	}
+	slug := strings.Trim(code.String(), "_")
+	if slug == "" {
+		return "http_error"
+	}
+	if len(slug) > 64 {
+		slug = slug[:64]
+	}
+	return slug
 }
 
 // encode and decode functions removed - using encoding package instead

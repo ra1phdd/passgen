@@ -1,6 +1,7 @@
 package ratelimit
 
 import (
+	"encoding/json"
 	"net/http"
 	"sync"
 	"time"
@@ -79,7 +80,15 @@ func (l *Limiter) Middleware(getIP func(*http.Request) string) func(http.Handler
 				ip = "unknown"
 			}
 			if !l.Allow(ip) {
-				http.Error(w, `{"error":"rate limit exceeded"}`, http.StatusTooManyRequests)
+				w.Header().Set("Content-Type", "application/json; charset=utf-8")
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusTooManyRequests)
+				if err := json.NewEncoder(w).Encode(map[string]string{
+					"error": "rate limit exceeded",
+					"code":  "rate_limit_exceeded",
+				}); err != nil {
+					return
+				}
 				return
 			}
 			next.ServeHTTP(w, r)

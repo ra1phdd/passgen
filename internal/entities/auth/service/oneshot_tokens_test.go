@@ -276,6 +276,7 @@ func TestPendingRegistrationExpiration(t *testing.T) {
 		CredentialID: []byte("cred"),
 		SetupToken:   "token",
 		InviteToken:  "token",
+		Setup:        false,
 		ExpiresAt:    now.Add(1 * time.Second),
 	}
 

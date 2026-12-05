@@ -4,11 +4,14 @@ package service
 
 import (
 	"context"
+	"database/sql"
 	"errors"
+	"path/filepath"
 	"testing"
 	"time"
 
-	"github.com/ra1phdd/passgen/internal/core/opaque"
+	opaquev1 "github.com/bytemare/opaque"
+	appopaque "github.com/ra1phdd/passgen/internal/core/opaque"
 	"github.com/ra1phdd/passgen/internal/entities/vault/repository/sqlite"
 )
 
@@ -17,7 +20,7 @@ func TestAuthFlow_SetupAndLogin(t *testing.T) {
 	store, cleanup := setupTestDB(t)
 	defer cleanup()
 
-	opaqueServer, err := opaque.New("")
+	opaqueServer, err := appopaque.New("")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -32,22 +35,40 @@ func TestAuthFlow_SetupAndLogin(t *testing.T) {
 	svc := New(store, opaqueServer, cfg, nil)
 	ctx := context.Background()
 
-	// Ensure bootstrap creates setup token
+	// Ensure bootstrap creates an in-memory setup token without persisting it.
 	if err := svc.EnsureBootstrap(ctx); err != nil {
 		t.Fatal(err)
 	}
-
-	// Get setup token
-	_, expiresAt, err := store.GetSetupToken(ctx)
-	if err != nil {
-		t.Fatal(err)
+	setupToken := svc.setupToken
+	if setupToken == "" {
+		t.Fatal("bootstrap setup token is empty")
 	}
-
-	if time.Now().After(expiresAt) {
+	if time.Now().After(svc.setupTokenExpiresAt) {
 		t.Error("setup token should not be expired")
 	}
+	if _, _, err := store.GetSetupToken(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("setup token should not be persisted, GetSetupToken() error = %v", err)
+	}
 
-	// Count should be 0
+	// A fresh process over the same empty database issues a new in-memory token.
+	restarted := New(store, opaqueServer, cfg, nil)
+	if err := restarted.EnsureBootstrap(ctx); err != nil {
+		t.Fatalf("EnsureBootstrap() after restart error = %v", err)
+	}
+	if restarted.setupToken == "" || restarted.setupToken == setupToken {
+		t.Fatal("restart did not generate a fresh setup token")
+	}
+	svc = restarted
+	setupToken = svc.setupToken
+
+	// Repeated bootstrap checks keep the same token in this process.
+	if err := svc.EnsureBootstrap(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if svc.setupToken != setupToken {
+		t.Fatal("repeated bootstrap check replaced the active in-memory token")
+	}
+
 	count, err := store.CountUsers(ctx)
 	if err != nil {
 		t.Fatal(err)
@@ -56,7 +77,7 @@ func TestAuthFlow_SetupAndLogin(t *testing.T) {
 		t.Errorf("expected 0 users, got %d", count)
 	}
 
-	// After creating a user, setup token should be deleted
+	// After an administrator exists, bootstrap state is cleared.
 	user := sqlite.User{
 		ID:            "user-1",
 		Username:      "admin",
@@ -68,20 +89,221 @@ func TestAuthFlow_SetupAndLogin(t *testing.T) {
 		TOTPSecret:    nil,
 		TOTPEnabled:   false,
 	}
-
 	if err := store.CreateUser(ctx, user); err != nil {
 		t.Fatal(err)
 	}
-
-	// Bootstrap should delete setup token
 	if err := svc.EnsureBootstrap(ctx); err != nil {
 		t.Fatal(err)
 	}
-
-	_, _, err = store.GetSetupToken(ctx)
-	if err == nil {
-		t.Error("setup token should be deleted after first user")
+	if svc.setupToken != "" {
+		t.Fatal("in-memory setup token should be cleared after an administrator exists")
 	}
+	if _, _, err := store.GetSetupToken(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("database setup token should remain absent, got error %v", err)
+	}
+}
+
+func TestBootstrapSetupTokenIsMemoryOnlyAndConsumedOnAdminSession(t *testing.T) {
+	t.Parallel()
+	store, cleanup := setupTestDB(t)
+	defer cleanup()
+	ctx := context.Background()
+	opaqueServer, err := appopaque.New("")
+	if err != nil {
+		t.Fatalf("appopaque.New() error = %v", err)
+	}
+	cfg := Config{SessionIdle: 15 * time.Minute, SessionAbsolute: 8 * time.Hour, SetupTTL: 15 * time.Minute, InviteTTL: 24 * time.Hour}
+	svc := New(store, opaqueServer, cfg, nil)
+	if err := svc.EnsureBootstrap(ctx); err != nil {
+		t.Fatalf("EnsureBootstrap() error = %v", err)
+	}
+	token := svc.setupToken
+	if token == "" {
+		t.Fatal("in-memory setup token is empty")
+	}
+	if _, _, err := store.GetSetupToken(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("setup token was persisted: %v", err)
+	}
+
+	conf := opaquev1.DefaultConfiguration()
+	client, err := conf.Client()
+	if err != nil {
+		t.Fatalf("Client() error = %v", err)
+	}
+	password := []byte("Master!Password1")
+	username := "first-admin"
+	registrationRequest, err := client.RegistrationInit(password)
+	if err != nil {
+		t.Fatalf("RegistrationInit() error = %v", err)
+	}
+	transaction, responseBytes, err := svc.StartRegistration(ctx, token, username, registrationRequest.Serialize(), true)
+	if err != nil {
+		t.Fatalf("StartRegistration() error = %v", err)
+	}
+	registrationResponse, err := client.Deserialize.RegistrationResponse(responseBytes)
+	if err != nil {
+		t.Fatalf("RegistrationResponse() error = %v", err)
+	}
+	record, _, err := client.RegistrationFinalize(registrationResponse, []byte(username), opaqueServer.Identity())
+	if err != nil {
+		t.Fatalf("RegistrationFinalize() error = %v", err)
+	}
+	session, err := svc.CompleteRegistration(ctx, transaction, token, record.Serialize(), []byte("encrypted-envelope"), true)
+	if err != nil {
+		t.Fatalf("CompleteRegistration() error = %v", err)
+	}
+	if session.User.Role != "admin" {
+		t.Fatalf("created role = %q, want admin", session.User.Role)
+	}
+	if svc.setupToken != "" {
+		t.Fatal("in-memory setup token was not cleared after creating the administrator session")
+	}
+	if _, _, err := store.GetSetupToken(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("database setup token appeared after registration: %v", err)
+	}
+	if _, _, err := svc.StartRegistration(ctx, token, "second-admin", []byte("invalid"), true); err == nil {
+		t.Fatal("consumed setup token allowed another bootstrap registration")
+	}
+}
+
+func TestBootstrapConsumesTokenWhenSessionCreationFails(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "auth.db")
+	store, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = db.Close() })
+	if _, err := db.ExecContext(ctx, `CREATE TRIGGER reject_test_session BEFORE INSERT ON sessions
+BEGIN SELECT RAISE(ABORT, 'test session storage failure'); END`); err != nil {
+		t.Fatal(err)
+	}
+	svc := newTestService(t, store, Config{SessionIdle: time.Minute, SessionAbsolute: time.Hour, SetupTTL: time.Minute, InviteTTL: time.Hour})
+	svc.log = nil
+	transaction, token, record := beginBootstrapRegistration(t, svc, "first-admin")
+	if _, err := svc.CompleteRegistration(ctx, transaction, token, record, []byte("envelope"), true); err == nil {
+		t.Fatal("expected session creation to fail")
+	}
+	user, err := store.FindUserByUsername(ctx, "first-admin")
+	if err != nil || user.Role != "admin" {
+		t.Fatalf("persisted user role = %q, err = %v; want admin", user.Role, err)
+	}
+	client, err := opaquev1.DefaultConfiguration().Client()
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := client.RegistrationInit([]byte("test master password"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := svc.StartRegistration(ctx, token, "other-admin", request.Serialize(), true); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("registration with consumed token: got %v, want ErrUnauthorized", err)
+	}
+}
+
+func TestBootstrapCreatesOneAdminAcrossRepositories(t *testing.T) {
+	t.Parallel()
+	ctx := t.Context()
+	path := filepath.Join(t.TempDir(), "auth.db")
+	cfg := Config{SessionIdle: time.Minute, SessionAbsolute: time.Hour, SetupTTL: time.Minute, InviteTTL: time.Hour}
+	first, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = first.Close() })
+	second, err := sqlite.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = second.Close() })
+	type attempt struct {
+		svc         *Service
+		transaction string
+		token       string
+		record      []byte
+	}
+	attempts := make([]attempt, 0, 2)
+	for i, store := range []*sqlite.Repository{first, second} {
+		svc := newTestService(t, store, cfg)
+		svc.log = nil
+		username := []string{"first-admin", "other-admin"}[i]
+		transaction, token, record := beginBootstrapRegistration(t, svc, username)
+		attempts = append(attempts, attempt{svc: svc, transaction: transaction, token: token, record: record})
+	}
+	start := make(chan struct{})
+	type result struct {
+		session SessionResult
+		err     error
+	}
+	results := make(chan result, 2)
+	for _, a := range attempts {
+		go func() {
+			<-start
+			session, err := a.svc.CompleteRegistration(ctx, a.transaction, a.token, a.record, []byte("envelope"), true)
+			results <- result{session: session, err: err}
+		}()
+	}
+	close(start)
+	var adminID string
+	var denied int
+	for range 2 {
+		outcome := <-results
+		switch {
+		case errors.Is(outcome.err, ErrUnauthorized):
+			denied++
+		case outcome.err != nil:
+			t.Errorf("CompleteRegistration: %v", outcome.err)
+		case outcome.session.User.Role != "admin" || outcome.session.Token == "":
+			t.Error("successful bootstrap did not issue an admin session")
+		default:
+			adminID = outcome.session.User.ID
+		}
+	}
+	if denied != 1 || adminID == "" {
+		t.Fatalf("expected one admin session and one ErrUnauthorized, got %d denials", denied)
+	}
+	users, err := second.ListUsers(ctx)
+	if err != nil || len(users) != 1 || users[0].ID != adminID {
+		t.Fatalf("expected the winning admin to be the only persisted user: count = %d, err = %v", len(users), err)
+	}
+	if _, _, err := second.GetSetupToken(ctx); !errors.Is(err, sql.ErrNoRows) {
+		t.Fatalf("setup token persisted: %v", err)
+	}
+}
+
+func beginBootstrapRegistration(t *testing.T, svc *Service, username string) (string, string, []byte) {
+	t.Helper()
+	if err := svc.EnsureBootstrap(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	token := svc.setupToken
+	client, err := opaquev1.DefaultConfiguration().Client()
+	if err != nil {
+		t.Fatal(err)
+	}
+	request, err := client.RegistrationInit([]byte("test master password"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	transaction, responseBytes, err := svc.StartRegistration(t.Context(), token, username, request.Serialize(), true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	response, err := client.Deserialize.RegistrationResponse(responseBytes)
+	if err != nil {
+		t.Fatal(err)
+	}
+	record, _, err := client.RegistrationFinalize(response, []byte(username), svc.opaque.Identity())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return transaction, token, record.Serialize()
 }
 
 func TestAuthFlow_InviteRegistration(t *testing.T) {
@@ -142,7 +364,7 @@ func TestAuthFlow_SessionExpiry(t *testing.T) {
 	store, cleanup := setupTestDB(t)
 	defer cleanup()
 
-	opaqueServer, err := opaque.New("")
+	opaqueServer, err := appopaque.New("")
 	if err != nil {
 		t.Fatal(err)
 	}

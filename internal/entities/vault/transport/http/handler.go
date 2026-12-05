@@ -3,6 +3,7 @@ package http
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"net/http"
 	"strings"
 
@@ -10,10 +11,7 @@ import (
 	"github.com/ra1phdd/passgen/internal/entities/vault/repository/sqlite"
 )
 
-const (
-	maxCiphertextSize = 4 << 10  // 4KB per item
-	maxVaultItems     = 10000    // max items per user
-)
+const maxCiphertextSize = 4 << 10 // 4KB per item
 
 type Authenticator interface {
 	ValidateSession(ctx context.Context, token string) (sqlite.User, sqlite.Session, error)
@@ -39,8 +37,13 @@ func New(auth Authenticator, repo Repository, publicOrigin string) *Handler {
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	if r.Method != http.MethodGet && r.Method != http.MethodHead {
-		if r.Header.Get("Origin") != h.publicOrigin || r.Header.Get("X-Csrf-Token") == "" || cookie(r, "csrf") != r.Header.Get("X-Csrf-Token") {
-			writeError(w, http.StatusForbidden, "request rejected")
+		if r.Header.Get("Origin") != h.publicOrigin {
+			writeErrorCode(w, http.StatusForbidden, "origin_mismatch", "Origin header is missing or does not match the configured public origin")
+			return
+		}
+		csrf := r.Header.Get("X-Csrf-Token")
+		if csrf == "" || cookie(r, "csrf") != csrf {
+			writeErrorCode(w, http.StatusForbidden, "csrf_invalid", "CSRF token is missing or invalid; reload the page and sign in again")
 			return
 		}
 	}
@@ -57,10 +60,9 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, "/api/vault/items/"):
 		h.delete(w, r, user)
 	default:
-		http.NotFound(w, r)
+		writeErrorCode(w, http.StatusNotFound, "vault_route_not_found", "No vault endpoint matches the requested method and path; check the URL and HTTP method")
 	}
 }
-
 
 type itemDTO struct {
 	ID         string `json:"id"`
@@ -110,25 +112,11 @@ func (h *Handler) put(w http.ResponseWriter, r *http.Request, user sqlite.User) 
 		return
 	}
 
-	// Check vault size limit
-	items, err := h.repo.List(r.Context(), user.ID)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "cannot check vault size")
-		return
-	}
-	isUpdate := false
-	for _, existing := range items {
-		if existing.ID == item.ID {
-			isUpdate = true
-			break
-		}
-	}
-	if len(items) >= maxVaultItems && !isUpdate {
-		writeError(w, http.StatusForbidden, "vault is full")
-		return
-	}
-
 	if err := h.repo.Put(r.Context(), user.ID, sqlite.Item{ID: item.ID, Nonce: nonce, Ciphertext: ciphertext, Version: item.Version}); err != nil {
+		if errors.Is(err, sqlite.ErrVaultFull) {
+			writeError(w, http.StatusForbidden, "vault is full")
+			return
+		}
 		writeError(w, http.StatusInternalServerError, "cannot save vault record")
 		return
 	}
@@ -168,5 +156,38 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {
-	writeJSON(w, status, map[string]string{"error": message})
+	writeJSON(w, status, map[string]string{"error": message, "code": debugErrorCode(message)})
+}
+
+func writeErrorCode(w http.ResponseWriter, status int, code, message string) {
+	writeJSON(w, status, map[string]string{"error": message, "code": code})
+}
+
+func debugErrorCode(message string) string {
+	switch strings.ToLower(message) {
+	case "неверный логин или пароль":
+		return "invalid_credentials"
+	case "код введён неверно":
+		return "invalid_totp"
+	}
+
+	var code strings.Builder
+	lastUnderscore := false
+	for _, char := range strings.ToLower(message) {
+		if char >= 'a' && char <= 'z' || char >= '0' && char <= '9' {
+			code.WriteRune(char)
+			lastUnderscore = false
+		} else if code.Len() > 0 && !lastUnderscore {
+			code.WriteByte('_')
+			lastUnderscore = true
+		}
+	}
+	slug := strings.Trim(code.String(), "_")
+	if slug == "" {
+		return "http_error"
+	}
+	if len(slug) > 64 {
+		slug = slug[:64]
+	}
+	return slug
 }

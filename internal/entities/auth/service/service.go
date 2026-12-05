@@ -38,6 +38,7 @@ type pendingRegistration struct {
 	CredentialID []byte
 	SetupToken   string
 	InviteToken  string
+	Setup        bool
 	ExpiresAt    time.Time
 }
 
@@ -45,6 +46,7 @@ type pendingLogin struct {
 	ID        string
 	UserID    string
 	Output    any
+	TOTP      bool
 	ExpiresAt time.Time
 }
 
@@ -65,6 +67,9 @@ type Service struct {
 	mu                   sync.Mutex
 	pendingRegistrations map[string]pendingRegistration
 	pendingLogins        map[string]pendingLogin
+	setupToken           string
+	setupTokenExpiresAt  time.Time
+	setupInProgress      bool
 }
 
 // New creates the auth service.
@@ -77,6 +82,9 @@ func New(store *sqlite.Repository, opaqueServer *appopaque.Server, cfg Config, l
 		mu:                   sync.Mutex{},
 		pendingRegistrations: make(map[string]pendingRegistration),
 		pendingLogins:        make(map[string]pendingLogin),
+		setupToken:           "",
+		setupTokenExpiresAt:  time.Time{},
+		setupInProgress:      false,
 	}
 }
 
@@ -87,32 +95,56 @@ func (s *Service) EnsureBootstrap(ctx context.Context) error {
 		return err
 	}
 	if count > 0 {
+		s.mu.Lock()
+		s.clearSetupTokenLocked()
+		s.mu.Unlock()
 		return s.store.DeleteSetupToken(ctx)
 	}
-	_, expiresAt, err := s.store.GetSetupToken(ctx)
-	if err == nil && time.Now().Before(expiresAt) {
-		return nil
-	}
-	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+	// Remove hashes left by versions that persisted the setup token.
+	if err := s.store.DeleteSetupToken(ctx); err != nil {
 		return err
+	}
+	s.mu.Lock()
+	if s.setupToken != "" && time.Now().Before(s.setupTokenExpiresAt) {
+		s.mu.Unlock()
+		return nil
 	}
 	token, err := NewToken()
 	if err != nil {
+		s.mu.Unlock()
 		return err
 	}
-	if err := s.store.SetSetupToken(ctx, token.Hash, time.Now().Add(s.config.SetupTTL)); err != nil {
-		return err
-	}
+	s.setupToken = token.Value
+	s.setupTokenExpiresAt = time.Now().Add(s.config.SetupTTL)
+	s.mu.Unlock()
 	if s.log != nil {
 		s.log.Warn("one-time setup token generated", logger.String("setup_token", token.Value))
 	}
 	return nil
 }
 
+func (s *Service) clearSetupTokenLocked() {
+	s.setupToken = ""
+	s.setupTokenExpiresAt = time.Time{}
+	for id, pending := range s.pendingRegistrations {
+		if pending.Setup {
+			delete(s.pendingRegistrations, id)
+		}
+	}
+}
+
 // StartRegistration begins setup or invite registration.
 func (s *Service) StartRegistration(ctx context.Context, token, username string, request []byte, setup bool) (string, []byte, error) {
 	if strings.TrimSpace(token) == "" {
 		return "", nil, ErrUnauthorized
+	}
+	if setup {
+		s.mu.Lock()
+		validSetupToken := s.setupToken != "" && time.Now().Before(s.setupTokenExpiresAt) && subtle.ConstantTimeCompare([]byte(token), []byte(s.setupToken)) == 1 && !s.setupInProgress
+		s.mu.Unlock()
+		if !validSetupToken {
+			return "", nil, ErrUnauthorized
+		}
 	}
 	canonicalUsername, err := NormalizeUsername(username)
 	if err != nil {
@@ -139,7 +171,7 @@ func (s *Service) StartRegistration(ctx context.Context, token, username string,
 	s.mu.Lock()
 	s.cleanupExpiredPendingLocked(time.Now())
 	expiresAt := time.Now().Add(expiresIn)
-	s.pendingRegistrations[id] = pendingRegistration{ID: id, Username: canonicalUsername, CredentialID: []byte(credentialID.Value), SetupToken: token, InviteToken: token, ExpiresAt: expiresAt}
+	s.pendingRegistrations[id] = pendingRegistration{ID: id, Username: canonicalUsername, CredentialID: []byte(credentialID.Value), SetupToken: token, InviteToken: token, Setup: setup, ExpiresAt: expiresAt}
 	s.mu.Unlock()
 	s.scheduleRegistrationExpiry(id, expiresAt)
 	return id, registrationRequest, nil
@@ -154,25 +186,53 @@ func (s *Service) CompleteRegistration(ctx context.Context, transactionID, token
 	if !ok || time.Now().After(pending.ExpiresAt) {
 		return SessionResult{}, ErrExpired
 	}
+	if pending.Setup != setup {
+		return SessionResult{}, ErrUnauthorized
+	}
 	if subtle.ConstantTimeCompare([]byte(token), []byte(pending.SetupToken)) != 1 {
 		return SessionResult{}, ErrUnauthorized
+	}
+	if setup {
+		s.mu.Lock()
+		if s.setupToken == "" || !time.Now().Before(s.setupTokenExpiresAt) || s.setupInProgress || subtle.ConstantTimeCompare([]byte(token), []byte(s.setupToken)) != 1 {
+			s.mu.Unlock()
+			return SessionResult{}, ErrUnauthorized
+		}
+		s.setupInProgress = true
+		s.mu.Unlock()
+		defer func() {
+			s.mu.Lock()
+			s.setupInProgress = false
+			s.mu.Unlock()
+		}()
 	}
 	if err := s.opaque.ValidateRecord(record); err != nil {
 		return SessionResult{}, fmt.Errorf("validate opaque record: %w", err)
 	}
-	if setup {
-		if err := s.store.ConsumeSetupToken(ctx, HashToken(token), time.Now()); err != nil {
+	if !setup {
+		if err := s.store.ConsumeInvitation(ctx, HashToken(token), time.Now()); err != nil {
 			return SessionResult{}, ErrUnauthorized
 		}
-	} else if err := s.store.ConsumeInvitation(ctx, HashToken(token), time.Now()); err != nil {
-		return SessionResult{}, ErrUnauthorized
 	}
 	userID := uuid.NewString()
 	role := "user"
 	if setup {
 		role = "admin"
 	}
-	if err := s.store.CreateUser(ctx, sqlite.User{ID: userID, Username: pending.Username, Role: role, Status: "active", OpaqueRecord: record, CredentialID: pending.CredentialID, VaultEnvelope: envelope, TOTPSecret: nil, TOTPEnabled: false}); err != nil {
+	user := sqlite.User{ID: userID, Username: pending.Username, Role: role, Status: "active", OpaqueRecord: record, CredentialID: pending.CredentialID, VaultEnvelope: envelope, TOTPSecret: nil, TOTPEnabled: false}
+	if setup {
+		created, err := s.store.CreateFirstUser(ctx, user)
+		if err != nil {
+			return SessionResult{}, err
+		}
+		// Once an account exists, setup is over even if a session cannot be issued.
+		s.mu.Lock()
+		s.clearSetupTokenLocked()
+		s.mu.Unlock()
+		if !created {
+			return SessionResult{}, ErrUnauthorized
+		}
+	} else if err := s.store.CreateUser(ctx, user); err != nil {
 		return SessionResult{}, err
 	}
 	return s.createSession(ctx, sqlite.User{ID: userID, Username: pending.Username, Role: role, Status: "active", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: false})
@@ -196,7 +256,7 @@ func (s *Service) StartLogin(ctx context.Context, username string, ke1 []byte) (
 	s.mu.Lock()
 	s.cleanupExpiredPendingLocked(time.Now())
 	expiresAt := time.Now().Add(5 * time.Minute)
-	s.pendingLogins[id] = pendingLogin{ID: id, UserID: user.ID, Output: output, ExpiresAt: expiresAt}
+	s.pendingLogins[id] = pendingLogin{ID: id, UserID: user.ID, Output: output, TOTP: false, ExpiresAt: expiresAt}
 	s.mu.Unlock()
 	s.scheduleLoginExpiry(id, expiresAt)
 	return id, ke2, nil
@@ -230,7 +290,7 @@ func (s *Service) FinishLogin(ctx context.Context, transactionID string, ke3 []b
 		s.mu.Lock()
 		s.cleanupExpiredPendingLocked(time.Now())
 		expiresAt := time.Now().Add(5 * time.Minute)
-		s.pendingLogins[challenge.Value] = pendingLogin{ID: challenge.Value, UserID: user.ID, Output: nil, ExpiresAt: expiresAt}
+		s.pendingLogins[challenge.Value] = pendingLogin{ID: challenge.Value, UserID: user.ID, Output: nil, TOTP: true, ExpiresAt: expiresAt}
 		s.mu.Unlock()
 		s.scheduleLoginExpiry(challenge.Value, expiresAt)
 		var empty SessionResult
@@ -281,14 +341,13 @@ func (s *Service) scheduleLoginExpiry(id string, expiresAt time.Time) {
 	})
 }
 
-
 // FinishTOTP verifies a pending login challenge and creates the session.
 func (s *Service) FinishTOTP(ctx context.Context, challenge, code string, verify func(context.Context, sqlite.User, string) bool) (SessionResult, error) {
 	s.mu.Lock()
 	pending, ok := s.pendingLogins[challenge]
 	delete(s.pendingLogins, challenge)
 	s.mu.Unlock()
-	if !ok || time.Now().After(pending.ExpiresAt) || !verifyForUser(ctx, s.store, pending.UserID, code, verify) {
+	if !ok || !pending.TOTP || time.Now().After(pending.ExpiresAt) || !verifyForUser(ctx, s.store, pending.UserID, code, verify) {
 		return SessionResult{}, ErrUnauthorized
 	}
 	user, err := s.store.FindUserByID(ctx, pending.UserID)
@@ -307,6 +366,11 @@ func verifyForUser(ctx context.Context, store *sqlite.Repository, userID, code s
 }
 
 func (s *Service) createSession(ctx context.Context, user sqlite.User) (SessionResult, error) {
+	// Serialize the session-count check with insertion so concurrent logins cannot
+	// bypass the per-user session limit within one process.
+	s.mu.Lock()
+	defer s.mu.Unlock()
+
 	// Check existing session count and enforce limit
 	type sessionLister interface {
 		ListSessions(ctx context.Context) ([]sqlite.Session, error)

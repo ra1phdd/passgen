@@ -2,6 +2,7 @@ package ratelimit
 
 import (
 	"context"
+	"encoding/json"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -54,6 +55,16 @@ func TestLimiter_Middleware(t *testing.T) {
 	handler.ServeHTTP(rec2, req2)
 	if rec2.Code != http.StatusTooManyRequests {
 		t.Errorf("second request should be blocked, got %d", rec2.Code)
+	}
+	if rec2.Header().Get("Content-Type") != "application/json; charset=utf-8" {
+		t.Errorf("content type = %q, want JSON", rec2.Header().Get("Content-Type"))
+	}
+	var payload map[string]string
+	if err := json.Unmarshal(rec2.Body.Bytes(), &payload); err != nil {
+		t.Fatalf("decode error response: %v", err)
+	}
+	if payload["error"] != "rate limit exceeded" || payload["code"] != "rate_limit_exceeded" {
+		t.Errorf("body = %#v, want structured rate-limit error", payload)
 	}
 }
 

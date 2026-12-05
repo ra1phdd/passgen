@@ -6,18 +6,23 @@ import (
 	"embed"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"time"
 
 	"github.com/google/uuid"
 	"github.com/pressly/goose/v3"
-	_ "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite"
+	sqlitelib "modernc.org/sqlite/lib"
 )
 
 //go:embed migrations/*.sql
 var embedMigrations embed.FS
 
 var gooseMigrationMu sync.Mutex
+
+// ErrVaultFull means that an item cannot be added to a vault at its quota.
+var ErrVaultFull = errors.New("vault is full")
 
 // Item is the opaque representation of one encrypted vault record.
 type Item struct {
@@ -58,6 +63,13 @@ type Invitation struct {
 	CreatedBy string
 	CreatedAt time.Time
 	ExpiresAt time.Time
+}
+
+// ListedInvitation adds consumption state to public invitation metadata.
+type ListedInvitation struct {
+	Invitation
+
+	Used bool
 }
 
 // Repository stores encrypted vault records without interpreting their payload.
@@ -122,6 +134,25 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
 	return nil
 }
 
+// CreateFirstUser creates the bootstrap account, returning false if an account already exists.
+func (r *Repository) CreateFirstUser(ctx context.Context, user User) (bool, error) {
+	// The existence check shares the INSERT's SQLite write transaction across connections.
+	result, err := r.db.ExecContext(ctx, `
+INSERT INTO users (id, username, role, status, opaque_record, credential_id, vault_envelope, totp_secret, totp_enabled, created_at, updated_at)
+SELECT ?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now')
+WHERE NOT EXISTS (SELECT 1 FROM users)`,
+		user.ID, user.Username, user.Role, user.Status, user.OpaqueRecord, user.CredentialID,
+		user.VaultEnvelope, user.TOTPSecret, user.TOTPEnabled)
+	if err != nil {
+		return false, fmt.Errorf("create first user: %w", err)
+	}
+	created, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("check first user creation: %w", err)
+	}
+	return created == 1, nil
+}
+
 // FindUserByUsername returns authentication metadata for a username.
 func (r *Repository) FindUserByUsername(ctx context.Context, username string) (User, error) {
 	var user User
@@ -156,7 +187,7 @@ FROM users WHERE id = ?`, userID).Scan(
 
 // ListUsers returns administrative metadata without vault payloads.
 func (r *Repository) ListUsers(ctx context.Context) ([]User, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT id, username, role, status, opaque_record, credential_id, vault_envelope, totp_secret, totp_enabled FROM users ORDER BY username`)
+	rows, err := r.db.QueryContext(ctx, `SELECT id, username, role, status, totp_enabled FROM users ORDER BY username`)
 	if err != nil {
 		return nil, fmt.Errorf("list users: %w", err)
 	}
@@ -165,7 +196,7 @@ func (r *Repository) ListUsers(ctx context.Context) ([]User, error) {
 	for rows.Next() {
 		var user User
 		var totpEnabled int
-		if err := rows.Scan(&user.ID, &user.Username, &user.Role, &user.Status, &user.OpaqueRecord, &user.CredentialID, &user.VaultEnvelope, &user.TOTPSecret, &totpEnabled); err != nil {
+		if err := rows.Scan(&user.ID, &user.Username, &user.Role, &user.Status, &totpEnabled); err != nil {
 			return nil, fmt.Errorf("scan user: %w", err)
 		}
 		user.TOTPEnabled = totpEnabled != 0
@@ -331,19 +362,20 @@ func (r *Repository) RevokeInvitation(ctx context.Context, invitationID string) 
 }
 
 // ListInvitations returns all invitations (active and used).
-func (r *Repository) ListInvitations(ctx context.Context) ([]Invitation, error) {
+func (r *Repository) ListInvitations(ctx context.Context) ([]ListedInvitation, error) {
 	rows, err := r.db.QueryContext(ctx, `SELECT id, created_by, created_at, expires_at, used_at FROM invitations ORDER BY created_at DESC`)
 	if err != nil {
 		return nil, fmt.Errorf("list invitations: %w", err)
 	}
 	defer rows.Close()
-	var invitations []Invitation
+	var invitations []ListedInvitation
 	for rows.Next() {
-		var inv Invitation
+		var inv ListedInvitation
 		var created, expires, used sql.NullString
 		if err := rows.Scan(&inv.ID, &inv.CreatedBy, &created, &expires, &used); err != nil {
 			return nil, fmt.Errorf("scan invitation: %w", err)
 		}
+		inv.Used = used.Valid
 		if created.Valid {
 			if inv.CreatedAt, err = time.Parse(time.RFC3339Nano, created.String); err != nil {
 				return nil, fmt.Errorf("parse created_at: %w", err)
@@ -440,7 +472,7 @@ func (r *Repository) DeleteUser(ctx context.Context, userID string) error {
 	return nil
 }
 
-// Put inserts or replaces one encrypted record for a user.
+// Put inserts or replaces one encrypted record for a user. Inserts at the quota return ErrVaultFull.
 func (r *Repository) Put(ctx context.Context, userID string, item Item) error {
 	if item.Version == 0 {
 		item.Version = 1
@@ -452,6 +484,10 @@ ON CONFLICT(id) DO UPDATE SET nonce=excluded.nonce, ciphertext=excluded.cipherte
 format_version=excluded.format_version, updated_at=datetime('now')
 WHERE vault_items.user_id = excluded.user_id`, item.ID, userID, item.Nonce, item.Ciphertext, item.Version)
 	if err != nil {
+		var sqliteErr *sqlite3.Error
+		if errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlitelib.SQLITE_CONSTRAINT_TRIGGER && strings.Contains(sqliteErr.Error(), ": vault_item_quota (") {
+			return ErrVaultFull
+		}
 		return fmt.Errorf("put vault item: %w", err)
 	}
 	return nil
