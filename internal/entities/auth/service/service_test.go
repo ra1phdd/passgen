@@ -22,6 +22,7 @@ func TestCleanupExpiredPendingRemovesExpiredEntries(t *testing.T) {
 		setupTokenExpiresAt: time.Time{},
 		setupInProgress:     false,
 		registrationTimer:   nil,
+		vaultMasterAttempts: nil,
 		pendingRegistrations: map[string]pendingRegistration{
 			"expired-registration": {ID: "expired-registration", Username: "", CredentialID: nil, SetupToken: "", InviteToken: "", Setup: false, ExpiresAt: now.Add(-time.Second)},
 			"live-registration":    {ID: "live-registration", Username: "", CredentialID: nil, SetupToken: "", InviteToken: "", Setup: false, ExpiresAt: now.Add(time.Minute)},

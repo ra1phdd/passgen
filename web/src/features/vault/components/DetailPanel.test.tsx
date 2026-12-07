@@ -98,6 +98,13 @@ describe('DetailPanel password reveal', () => {
     expect(event.defaultPrevented).toBe(false)
   })
 
+  it('does not repeat the generated status inside the result panel', () => {
+    const { container } = renderPanel()
+    const panel = container.querySelector('article')!
+    expect(panel.querySelector('[aria-label="Показать пароль"]')).not.toBeNull()
+    expect(panel.textContent).not.toContain('Сгенерирован')
+  })
+
   it('keeps saving rules available after closing the preview', () => {
     const { container, render, props } = renderPanel({ rules: { length: 23, digits: true, symbols: true }, rulesChanged: true })
     expect(container.querySelector('.save-rules-action')).not.toBeNull()

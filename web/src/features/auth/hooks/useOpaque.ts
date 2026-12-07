@@ -15,7 +15,7 @@ declare global {
 
 let loadingModule: Promise<NonNullable<Window['passgenOpaque']>> | undefined
 
-function loadOpaque() {
+export function loadOpaque() {
   if (window.passgenOpaque) return Promise.resolve(window.passgenOpaque)
   loadingModule ??= (async () => {
     const go = new (window as any).Go()

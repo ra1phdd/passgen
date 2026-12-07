@@ -15,6 +15,12 @@ interface VaultWriteResponse {
   revision: string
 }
 
+export interface VaultImportResult {
+  added: number
+  skipped: number
+  conflicts: number
+}
+
 export interface VaultItemsResponse {
   items: VaultItem[]
   next_cursor?: string
@@ -26,6 +32,16 @@ export const vaultAPI = {
     const query = new URLSearchParams({ limit: '64' })
     if (cursor) query.set('cursor', cursor)
     return api(`/api/vault/items?${query}`, { signal })
+  },
+
+  async importItems(items: readonly (EncryptedRecord & { id: string })[], options: { csrf: string; proof: string; signal: AbortSignal }): Promise<VaultImportResult> {
+    // Leave room for the transport deadlines to return a response.
+    return api('/api/vault/import', {
+      method: 'POST',
+      headers: { 'X-Csrf-Token': options.csrf, 'X-Vault-Import-Proof': options.proof },
+      body: JSON.stringify({ items: items.map(({ id, version, nonce, ciphertext }) => ({ id, version, nonce, ciphertext })) }),
+      signal: options.signal,
+    }, { timeoutMs: 95_000 })
   },
 
   async createItem(

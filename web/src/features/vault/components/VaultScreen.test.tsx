@@ -103,6 +103,37 @@ afterEach(() => {
   window.history.replaceState(null, '')
 })
 
+describe('VaultScreen toolbar', () => {
+  it('places search before the primary create action while retaining the vault heading for accessibility', () => {
+    const container = document.createElement('div')
+    document.body.append(container)
+    containers.push(container)
+    const root = createRoot(container)
+    roots.push(root)
+    act(() => root.render(
+      <ToastProvider>
+        <VaultScreen
+          user={{ id: 'user-1', username: 'admin', role: 'admin', totp_enabled: true }}
+          vaultKey={new Uint8Array()}
+          csrfToken="test-token"
+          onLogout={vi.fn()}
+          onStartTOTP={vi.fn()}
+          onOpenAdmin={vi.fn()}
+        />
+      </ToastProvider>
+    ))
+
+    const search = container.querySelector<HTMLInputElement>('input[aria-label="Поиск"]')!
+    const create = [...container.querySelectorAll('button')].find((button) => button.textContent === 'Создать')!
+    expect(search.closest('.toolbar')).toBe(create.parentElement)
+    expect(search.compareDocumentPosition(create)).toBe(Node.DOCUMENT_POSITION_FOLLOWING)
+    const heading = container.querySelector<HTMLHeadingElement>('h1')!
+    expect(heading.textContent).toBe('Хранилище')
+    expect(heading.tabIndex).toBe(-1)
+    expect(container.querySelector('.workspace')?.getAttribute('aria-labelledby')).toBe(heading.id)
+  })
+})
+
 describe('VaultScreen delete confirmation', () => {
   it.each([
     { scenario: 'initial vault load', loading: true },

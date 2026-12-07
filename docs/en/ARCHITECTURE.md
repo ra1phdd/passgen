@@ -54,7 +54,7 @@ docs/                    project and operations documentation
 2. The browser sends only serialized OPAQUE messages to the API.
 3. The server stores an OPAQUE registration record, credential identifier, and an encrypted vault envelope. It never stores the master password.
 4. A successful OPAQUE exchange returns an export key to the browser. The browser derives an AES-GCM vault key and an HMAC password-generation key with HKDF-SHA-256.
-5. The server creates an HttpOnly session cookie and a readable CSRF cookie. Vault unlock material is kept in tab memory, not persisted in IndexedDB or localStorage by the active login flow. Reloading requires the vault to be unlocked again even if the server session still exists.
+5. The server creates an HttpOnly session cookie and a readable CSRF cookie. Raw unlock keys stay in tab memory. On reload, the same tab can restore them from an encrypted `sessionStorage` handoff after the server revalidates the session. No raw vault keys or master password are stored in browser storage.
 6. Administrative endpoints require a session that has itself passed MFA. The initial administrator can enroll TOTP with a restricted session; successful enrollment rotates that session. Users with TOTP complete a second login challenge.
 
 ## Vault flow

@@ -97,6 +97,7 @@ func run() error {
 	defer stop()
 	authLimiter := ratelimit.New(stopCtx, rate.Limit(10.0/60.0), 10)
 	loginLimiter := ratelimit.New(stopCtx, rate.Limit(cfg.AuthRateLimit), 5)
+	vaultMasterLimiter := ratelimit.New(stopCtx, rate.Limit(cfg.AuthRateLimit), 10)
 	registrationLimiter := ratelimit.New(stopCtx, rate.Limit(3.0/60.0), 3)
 	totpVerifyLimiter := ratelimit.New(stopCtx, rate.Limit(5.0/60.0), 5)
 	totpSetupLimiter := ratelimit.New(stopCtx, rate.Limit(10.0/60.0), 5)
@@ -114,7 +115,7 @@ func run() error {
 	api := http.NewServeMux()
 	var draining atomic.Bool
 	api.Handle("GET /api/ready", authHandler.Middleware(readinessHandler(store.CheckReadiness, draining.Load)))
-	api.Handle("/api/vault/", authHandler.Middleware(vaultHandler))
+	registerVaultRoutes(api, authHandler.Middleware, vaultHandler)
 	authHandlerWithLimit := func(limiter *ratelimit.Limiter) http.Handler {
 		return limiter.Middleware(getIP)(authHandler.Middleware(authHandler))
 	}
@@ -122,6 +123,7 @@ func run() error {
 	api.Handle("/api/auth/register/finish", authHandlerWithLimit(registrationLimiter))
 	api.Handle("/api/auth/login/start", authHandlerWithLimit(loginLimiter))
 	api.Handle("/api/auth/login/finish", authHandlerWithLimit(loginLimiter))
+	api.Handle("/api/auth/vault-import/", authHandlerWithLimit(vaultMasterLimiter))
 	api.Handle("/api/auth/totp/verify", authHandlerWithLimit(totpVerifyLimiter))
 	api.Handle("/api/auth/totp/setup", authHandlerWithLimit(totpSetupLimiter))
 	api.Handle("/api/auth/totp/confirm", authHandlerWithLimit(totpSetupLimiter))
@@ -248,10 +250,16 @@ func newFrontendHandler(buildDir, backendProxyURL, basePath string, tlsEnabled b
 		return nil, errors.New("invalid backend proxy URL")
 	}
 	apiProxy := httputil.NewSingleHostReverseProxy(target)
+	// This listener cannot validate the grant; the backend does so before reading the batch.
+	importProxy := withVaultImportTimeouts(apiProxy, 65*time.Second, 90*time.Second)
 	fileServer := http.FileServer(http.Dir(buildDir))
 
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// Proxy API requests to backend
+		if r.Method == http.MethodPost && r.URL.Path == basePath+vaultImportPath {
+			importProxy.ServeHTTP(w, r)
+			return
+		}
 		if strings.HasPrefix(r.URL.Path, basePath+"/api/") {
 			apiProxy.ServeHTTP(w, r)
 			return

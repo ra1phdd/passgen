@@ -64,7 +64,10 @@ services:
             printf '%s\n' 'Invalid PASSGEN_BASE_PATH: use an empty value or slash-separated URL segments.' >&2
             exit 1 ;;
         esac
-        printf 'location ^~ %s/api/ {\n    proxy_pass http://passgen_backend;\n}\n' "$$base" > /var/run/passgen-api.conf
+        {
+          printf 'location = %s/api/vault/import {\n    client_max_body_size 32m;\n    proxy_http_version 1.1;\n    proxy_request_buffering off;\n    proxy_read_timeout 90s;\n    proxy_pass http://passgen_backend;\n}\n' "$$base"
+          printf 'location ^~ %s/api/ {\n    proxy_pass http://passgen_backend;\n}\n' "$$base"
+        } > /var/run/passgen-api.conf
         exec /docker-entrypoint.sh nginx -g 'daemon off;'
     depends_on:
       - passgen

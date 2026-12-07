@@ -33,6 +33,12 @@ export interface LoginStartResponse {
   transaction: string
 }
 
+interface VaultMasterFinishResponse {
+  user_id: string
+  envelope: string
+  grant: string
+}
+
 export type LoginFinishResponse = TotpVerifyResponse | {
   requires_totp: true
   challenge: string
@@ -52,13 +58,34 @@ export interface SetupStatusResponse {
   setup_required: boolean
 }
 
+interface SessionWrappingAccess {
+  user: User
+  mfa_verified: boolean
+  key: string
+  session: SessionDeadline
+}
+
 export const authAPI = {
-  async me(options?: { notifyUnauthorized?: boolean }): Promise<{ user: User; mfa_verified: boolean }> {
-    return api('/api/me', {}, options)
+  async me(options?: { notifyUnauthorized?: boolean; passive?: boolean }): Promise<{ user: User; mfa_verified: boolean }> {
+    return api(options?.passive ? '/api/me?touch=0' : '/api/me', { cache: 'no-store' }, options)
   },
 
   async sessionStatus(signal: AbortSignal): Promise<SessionDeadline> {
     return api('/api/auth/session', { cache: 'no-store', signal }, { notifyUnauthorized: false })
+  },
+
+  async sessionActivity(id: string, csrf: string, signal: AbortSignal): Promise<SessionDeadline> {
+    return api('/api/auth/session/activity', {
+      method: 'POST', cache: 'no-store', signal,
+      headers: { 'X-Csrf-Token': csrf }, body: JSON.stringify({ session_id: id }),
+    }, { notifyUnauthorized: false })
+  },
+
+  async sessionWrap(params: { sessionID: string; tabNonce: string }, signal: AbortSignal): Promise<SessionWrappingAccess> {
+    return api('/api/auth/session/wrap', {
+      method: 'POST', cache: 'no-store', signal,
+      body: JSON.stringify({ session_id: params.sessionID, tab_nonce: params.tabNonce }),
+    }, { notifyUnauthorized: false })
   },
 
   async setupStatus(): Promise<SetupStatusResponse> {
@@ -107,6 +134,20 @@ export const authAPI = {
     return api('/api/auth/login/finish', {
       method: 'POST',
       body: JSON.stringify(params),
+    }, { notifyUnauthorized: false })
+  },
+
+  async vaultMasterStart(message: string, csrfToken: string): Promise<LoginStartResponse> {
+    return api('/api/auth/vault-import/start', {
+      method: 'POST', cache: 'no-store',
+      headers: { 'X-Csrf-Token': csrfToken }, body: JSON.stringify({ message }),
+    }, { notifyUnauthorized: false })
+  },
+
+  async vaultMasterFinish(params: { transaction: string; message: string }, csrfToken: string): Promise<VaultMasterFinishResponse> {
+    return api('/api/auth/vault-import/finish', {
+      method: 'POST', cache: 'no-store',
+      headers: { 'X-Csrf-Token': csrfToken }, body: JSON.stringify(params),
     }, { notifyUnauthorized: false })
   },
 

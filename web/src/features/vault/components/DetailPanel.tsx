@@ -1,5 +1,5 @@
 import React, { useState, useId, useLayoutEffect, useRef } from 'react'
-import { KeyRound, ArrowRight, Check, Trash2, Copy, X } from 'lucide-react'
+import { KeyRound, ArrowRight, Trash2, Copy, X } from 'lucide-react'
 import { type PasswordRules } from '../../../generator'
 import { isValidPasswordLength, PASSWORD_LENGTH_MIN, PASSWORD_LENGTH_MAX, usePasswordGeneration } from '../hooks/usePasswordGeneration'
 import type { VaultItem } from '../hooks/useVault'
@@ -170,8 +170,10 @@ export function DetailPanel({
               aria-expanded={secretVisible}
               onClick={toggleSecretVisible}
             >
-              {!secretVisible && <SpoilerParticles revealed={secretVisible} />}
-              {secret}
+              <span className="secret-text">
+                {!secretVisible && <SpoilerParticles revealed={secretVisible} />}
+                {secret}
+              </span>
             </button>
             <button className="icon-button" title="Скопировать" aria-label="Скопировать пароль" onClick={handleCopySecret} disabled={rulesChanged}>
               <Copy size={16} />
@@ -218,15 +220,10 @@ export function DetailPanel({
           </button>
         </>
       )}
-      {(secret || rulesChanged) && (
-        <div className="detail-foot">
-          {secret && !rulesChanged && <span><Check size={14} />Сгенерирован</span>}
-          {rulesChanged && (
-            <button type="button" className="text-button save-rules-action" onClick={onSaveRules} disabled={savingRules || !validLength}>
-              {savingRules ? 'Сохраняем...' : 'Сохранить изменения'}
-            </button>
-          )}
-        </div>
+      {rulesChanged && (
+        <button type="button" className="text-button save-rules-action" onClick={onSaveRules} disabled={savingRules || !validLength}>
+          {savingRules ? 'Сохраняем...' : 'Сохранить изменения'}
+        </button>
       )}
     </article>
   )

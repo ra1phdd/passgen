@@ -68,8 +68,15 @@ class DeploymentTests(unittest.TestCase):
                         "/var/run/passgen-api.conf", str(fragment))
                     subprocess.run([shell, options, script], env=nginx["environment"],
                                    check=True, capture_output=True, timeout=5)
-                    self.assertIn(f"location ^~ {base}/api/ {{", fragment.read_text())
-                    self.assertIn("proxy_pass http://passgen_backend;", fragment.read_text())
+                    routes = fragment.read_text()
+                    exact = routes.split(f"location = {base}/api/vault/import {{\n", 1)[1].split("}", 1)[0]
+                    self.assertIn("    client_max_body_size 32m;\n", exact)
+                    self.assertIn("    proxy_http_version 1.1;\n", exact)
+                    self.assertIn("    proxy_request_buffering off;\n", exact)
+                    self.assertIn("    proxy_read_timeout 90s;\n", exact)
+                    self.assertIn("    proxy_pass http://passgen_backend;\n", exact)
+                    self.assertIn(f"location ^~ {base}/api/ {{\n    proxy_pass http://passgen_backend;\n}}", routes)
+                    self.assertEqual(routes.count("proxy_request_buffering off;"), 1)
                 config = (DEPLOY / "nginx.conf").read_text()
                 self.assertIn("include /var/run/passgen-api.conf;", config)
                 self.assertIn("server passgen:8090;", config)

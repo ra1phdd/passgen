@@ -38,12 +38,16 @@ type Repository interface {
 type Handler struct {
 	auth         Authenticator
 	repo         Repository
+	importer     vaultImporter
 	publicOrigin string
 }
 
 // New creates a vault API handler.
-func New(auth Authenticator, repo Repository, publicOrigin string) *Handler {
-	return &Handler{auth: auth, repo: repo, publicOrigin: publicOrigin}
+func New(auth Authenticator, repo interface {
+	Repository
+	vaultImporter
+}, publicOrigin string) *Handler {
+	return &Handler{auth: auth, repo: repo, importer: repo, publicOrigin: publicOrigin}
 }
 
 func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
@@ -76,6 +80,8 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 		h.list(w, r, user)
 	case r.Method == http.MethodPost && r.URL.Path == itemsPath:
 		h.writeItem(w, r, user)
+	case r.Method == http.MethodPost && r.URL.Path == importPath:
+		h.importVault(w, r, user.ID)
 	case (r.Method == http.MethodPut || r.Method == http.MethodPatch) && strings.HasPrefix(r.URL.Path, itemsPath+"/"):
 		h.writeItem(w, r, user)
 	case r.Method == http.MethodDelete && strings.HasPrefix(r.URL.Path, itemsPath+"/"):
@@ -85,12 +91,17 @@ func (h *Handler) ServeHTTP(w http.ResponseWriter, r *http.Request) {
 	}
 }
 
-type itemDTO struct {
+type encryptedItemDTO struct {
 	ID         string `json:"id"`
 	Nonce      string `json:"nonce"`
 	Ciphertext string `json:"ciphertext"`
 	Version    int    `json:"version"`
-	Revision   string `json:"revision,omitempty"`
+}
+
+type itemDTO struct {
+	encryptedItemDTO
+
+	Revision string `json:"revision,omitempty"`
 }
 
 func (h *Handler) list(w http.ResponseWriter, r *http.Request, user sqlite.User) {
@@ -110,7 +121,10 @@ func (h *Handler) list(w http.ResponseWriter, r *http.Request, user sqlite.User)
 	}
 	response := make([]itemDTO, 0, len(page.Items))
 	for _, item := range page.Items {
-		response = append(response, itemDTO{ID: item.ID, Nonce: encoding.EncodeRawURL(item.Nonce), Ciphertext: encoding.EncodeRawURL(item.Ciphertext), Version: item.Version, Revision: item.Revision})
+		response = append(response, itemDTO{
+			ID: item.ID, Nonce: encoding.EncodeRawURL(item.Nonce), Ciphertext: encoding.EncodeRawURL(item.Ciphertext), Version: item.Version,
+			Revision: item.Revision,
+		})
 	}
 	result := map[string]any{"items": response}
 	if query.Legacy || query.After == 0 {
@@ -194,38 +208,13 @@ func (h *Handler) writeItem(w http.ResponseWriter, r *http.Request, user sqlite.
 		writeError(w, http.StatusBadRequest, "use PATCH to update a record by revision")
 		return
 	}
-	if item.Version != 0 && item.Version != 1 { // Legacy writes may omit version.
-		writeError(w, http.StatusBadRequest, "unsupported record version")
-		return
-	}
-
-	// Validate base64 decoding with explicit error handling
-	nonce, err := encoding.DecodeRawURL(item.Nonce)
+	item.ID = id
+	record, err := item.decode()
 	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid nonce: must be valid base64")
+		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	if len(nonce) != sqlite.VaultNonceSize {
-		writeError(w, http.StatusBadRequest, "invalid nonce length")
-		return
-	}
-
-	ciphertext, err := encoding.DecodeRawURL(item.Ciphertext)
-	if err != nil {
-		writeError(w, http.StatusBadRequest, "invalid ciphertext: must be valid base64")
-		return
-	}
-
-	if len(ciphertext) < minCiphertextSize {
-		writeError(w, http.StatusBadRequest, "ciphertext too short")
-		return
-	}
-	if len(ciphertext) > sqlite.MaxVaultCiphertextSize {
-		writeError(w, http.StatusBadRequest, "ciphertext too large")
-		return
-	}
-
-	record := sqlite.Item{ID: id, Nonce: nonce, Ciphertext: ciphertext, Version: item.Version, Revision: item.Revision}
+	record.Revision = item.Revision
 	status := http.StatusOK
 	var revision string
 	switch r.Method {
@@ -255,6 +244,33 @@ func (h *Handler) writeItem(w http.ResponseWriter, r *http.Request, user sqlite.
 	default:
 		writeJSON(w, status, map[string]string{"revision": revision})
 	}
+}
+
+func (item encryptedItemDTO) decode() (sqlite.Item, error) {
+	if item.Nonce == "" || item.Ciphertext == "" {
+		return sqlite.Item{}, errors.New("invalid encrypted record")
+	}
+	if item.Version != 0 && item.Version != 1 { // Legacy writes may omit version.
+		return sqlite.Item{}, errors.New("unsupported record version")
+	}
+	nonce, err := encoding.DecodeRawURL(item.Nonce)
+	if err != nil {
+		return sqlite.Item{}, errors.New("invalid nonce: must be valid base64")
+	}
+	if len(nonce) != sqlite.VaultNonceSize {
+		return sqlite.Item{}, errors.New("invalid nonce length")
+	}
+	ciphertext, err := encoding.DecodeRawURL(item.Ciphertext)
+	if err != nil {
+		return sqlite.Item{}, errors.New("invalid ciphertext: must be valid base64")
+	}
+	if len(ciphertext) < minCiphertextSize {
+		return sqlite.Item{}, errors.New("ciphertext too short")
+	}
+	if len(ciphertext) > sqlite.MaxVaultCiphertextSize {
+		return sqlite.Item{}, errors.New("ciphertext too large")
+	}
+	return sqlite.Item{ID: item.ID, Nonce: nonce, Ciphertext: ciphertext, Version: item.Version, Revision: ""}, nil
 }
 
 func (h *Handler) delete(w http.ResponseWriter, r *http.Request, user sqlite.User) {

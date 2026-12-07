@@ -1,5 +1,5 @@
 import { execFileSync } from 'node:child_process';
-import { copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { copyFileSync, cpSync, existsSync, mkdtempSync, readFileSync, readdirSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -15,6 +15,7 @@ async function withBuildFixture(run) {
   try {
     for (const name of ['src', 'node_modules']) symlinkSync(join(web, name), join(root, name), 'dir');
     copyFileSync(join(web, 'index.html'), join(root, 'index.html'));
+    writeFileSync(join(root, 'package.json'), '{"type":"module"}');
     cpSync(join(web, 'public'), join(root, 'public'), { recursive: true });
     const env = { ...process.env };
     for (const name of Object.keys(env)) if (name.startsWith('VITE_')) delete env[name];
@@ -50,37 +51,10 @@ it('builds the whole subpath from web/.env', () => withBuildFixture(async ({ roo
 }), 30_000);
 
 async function runEntry(root, base) {
-  const { window } = new JSDOM(readFileSync(join(root, 'dist/index.html'), 'utf8'), {
-    url: `https://passgen.example.test${base}`, runScripts: 'outside-only',
-  });
-  const entry = window.document.querySelector('script[type=module]').getAttribute('src');
-  const registrations = [];
-  const requests = [];
-  Object.defineProperty(window.navigator, 'serviceWorker', { value: {
-    async register(url) { registrations.push(new URL(url, window.location.href).pathname); },
-  } });
-  // Exercise the real compiled entry, with HTTP and the WASM engine as local test boundaries.
-  window.fetch = async (target) => {
-    const path = new URL(target, window.location.href).pathname;
-    requests.push(path);
-    if (path.endsWith('/api/me')) return new Response(null, { status: 401 });
-    return Response.json({ setup_required: false });
-  };
-  window.Go = class {
-    importObject = {};
-    async run() { window.passgenOpaque = {}; }
-  };
-  window.WebAssembly.instantiateStreaming = async (response) => {
-    await response;
-    return { instance: {} };
-  };
-  try {
-    window.eval(readFileSync(join(root, 'dist', entry.slice(base.length)), 'utf8'));
-    await expect.poll(() => requests).toContain(`${base}api/setup/status`);
-    return { requests, registrations };
-  } finally {
-    window.close();
-  }
+  // The actual emitted entry is ESM when the transfer tools are split into chunks.
+  // Isolate browser globals in a subprocess rather than evaluating ESM as a script.
+  const runner = fileURLToPath(new URL('./release-entry.mjs', import.meta.url));
+  return JSON.parse(execFileSync(process.execPath, [runner, root, base], { encoding: 'utf8', timeout: 10_000 }));
 }
 
 it.each(['/', '/passgen/'])('requests the pinned WASM URL from the built client at %s', (base) => withBuildFixture(async ({ root, build }) => {
@@ -152,6 +126,9 @@ it.each(['/', '/passgen/'])('binds the installed worker cache to release assets 
         [page.querySelector('script:not([type=module])').getAttribute('src')]: 'text/javascript',
         [page.querySelector('meta[name=opaque-wasm]').content]: 'application/wasm',
       };
+      for (const name of readdirSync(join(root, 'dist/assets'))) {
+        if (name.endsWith('.js')) entries[`${base}assets/${name}`] = 'text/javascript';
+      }
       const css = page.querySelector('link[rel=stylesheet]').getAttribute('href');
       const styles = readFileSync(join(root, 'dist', css.slice(base.length)), 'utf8');
       for (const [, font] of styles.matchAll(/url\(["']?([^"'()]+\.ttf)["']?\)/g)) {

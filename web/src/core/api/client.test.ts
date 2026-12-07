@@ -1,6 +1,7 @@
 // @vitest-environment jsdom
 import { afterEach, beforeEach, expect, it, vi } from 'vitest'
 import { api, clearUnauthorizedHandler, setUnauthorizedHandler } from './client'
+import { vaultAPI } from './vault'
 
 beforeEach(() => {
   vi.stubGlobal('AbortSignal', new Proxy(AbortSignal, {
@@ -42,6 +43,36 @@ it('does not imply a write failed if its result cannot be observed', async () =>
   const outcome = api('/write', { method: 'PUT' }).catch((error: unknown) => error)
   await vi.advanceTimersByTimeAsync(25_000)
   expect(await outcome).toHaveProperty('code', 'write_outcome_unknown')
+})
+
+it('lets a slow vault import finish after the ordinary request deadline', async () => {
+  vi.useFakeTimers()
+  const result = { added: 1, skipped: 0, conflicts: 0 }
+  vi.stubGlobal('fetch', (_path: string, request: RequestInit) => Promise.race([
+    new Promise<Response>((resolve) => setTimeout(() => resolve(Response.json(result)), 40_000)),
+    waitForAbort(request.signal),
+  ]))
+  const outcome = vaultAPI.importItems([], { csrf: 'fixture-csrf', proof: 'fixture-grant', signal: new AbortController().signal })
+  const settled = outcome.catch((error: unknown) => error)
+  await vi.advanceTimersByTimeAsync(40_000)
+  expect(await settled).toEqual(result)
+})
+
+it('bounds vault imports without treating an unobserved write as a failure', async () => {
+  vi.useFakeTimers()
+  const caller = new AbortController()
+  const fetcher = vi.fn((_path: string, request: RequestInit) => waitForAbort(request.signal))
+  vi.stubGlobal('fetch', fetcher)
+  const outcome = vaultAPI.importItems([], { csrf: 'fixture-csrf', proof: 'fixture-grant', signal: caller.signal })
+    .catch((error: unknown) => error)
+  const signal = fetcher.mock.calls[0][1].signal
+  await vi.advanceTimersByTimeAsync(94_999)
+  expect(signal?.aborted).toBe(false)
+  await vi.advanceTimersByTimeAsync(1)
+  expect(signal?.aborted).toBe(true)
+  expect(await outcome).toHaveProperty('code', 'write_outcome_unknown')
+  expect(caller.signal.aborted).toBe(false)
+  expect(vi.getTimerCount()).toBe(0)
 })
 
 it('preserves caller cancellation', async () => {

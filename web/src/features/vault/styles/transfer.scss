@@ -1,0 +1,65 @@
+.vault-transfer {
+  --transfer-control-inset: var(--space-3);
+
+  form .muted {
+    margin-block: 0;
+  }
+
+  .switch-label {
+    min-height: 1.5rem;
+    padding-inline-end: var(--transfer-control-inset);
+
+    .switch {
+      flex: 0 0 2rem;
+      margin-inline-start: auto;
+    }
+  }
+
+  @media (pointer: coarse) {
+    .switch-label {
+      min-height: 2.75rem;
+    }
+  }
+}
+
+.vault-transfer-select {
+  position: relative;
+  display: block;
+
+  select {
+    appearance: none;
+    padding-inline-end: calc(var(--transfer-control-inset) + 1.5rem);
+  }
+
+  svg {
+    position: absolute;
+    inset-inline-end: var(--transfer-control-inset);
+    inset-block: 0;
+    margin-block: auto;
+    color: var(--color-text-secondary);
+    pointer-events: none;
+  }
+}
+
+.vault-transfer-passwords {
+  display: grid;
+  gap: var(--space-3);
+}
+
+.vault-transfer-submit[data-complete]:disabled {
+  opacity: 1;
+  min-height: var(--height-input);
+  height: auto;
+  padding-block: var(--space-2);
+  text-align: center;
+  white-space: normal;
+}
+
+.vault-transfer-status {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip-path: inset(50%);
+  white-space: nowrap;
+}

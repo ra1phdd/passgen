@@ -12,6 +12,7 @@
   },
   "dependencies": {
     "@vitejs/plugin-react": "latest",
+    "@zip.js/zip.js": "2.25.1",
     "lucide-react": "latest",
     "react": "latest",
     "react-dom": "latest",

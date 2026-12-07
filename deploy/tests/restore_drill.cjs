@@ -1,7 +1,7 @@
 // Local fixture only: use a prebuilt image, a fresh volume, and newly generated keys.
 const { chromium } = require(process.env.PASSGEN_PLAYWRIGHT_MODULE || 'playwright-core')
 const { execFileSync } = require('node:child_process')
-const { mkdtempSync, rmSync, writeFileSync } = require('node:fs')
+const { mkdtempSync, readFileSync, rmSync, writeFileSync } = require('node:fs')
 const { tmpdir } = require('node:os')
 const { join } = require('node:path')
 const { randomUUID, createHmac, randomBytes } = require('node:crypto')
@@ -14,6 +14,7 @@ const prefix = process.argv[3] || ''
 const name = 'passgen-browser-fixture-' + randomUUID().slice(0, 12)
 const volume = name + '-db'
 const restored = name + '-restored'
+const transferVolume = name + '-transfer'
 const helper = process.env.PASSGEN_RESTORE_HELPER || 'golang:1.27.2-bookworm'
 let step = 'startup'
 const fixturePassword = 'Fixture!BlueDragon-Ocean-4826'
@@ -67,7 +68,7 @@ async function sampleVaultReads(client, url) {
 }
 
 async function cleanup() {
-  for (const args of [['rm', '-f', name], ['volume', 'rm', volume], ['volume', 'rm', restored]]) {
+  for (const args of [['rm', '-f', name], ['volume', 'rm', volume], ['volume', 'rm', restored], ['volume', 'rm', transferVolume]]) {
     try { docker(args) } catch {}
   }
 }
@@ -158,11 +159,9 @@ async function run() {
         await creation.getByRole('alert').waitFor({ timeout: 12000 })
         assert(interruptedPayload, 'test did not intercept the first write')
         await page.unroute('**/api/vault/items?limit=64')
+        await page.waitForFunction(() => window.name.startsWith('passgen-reload:'))
         await page.reload()
-        const unlock = page.getByRole('heading', { name: 'Разблокируйте хранилище' })
-        await unlock.waitFor({ timeout: 12000 })
-        await page.locator('input[name=password]').fill(fixturePassword)
-        await page.getByRole('button', { name: 'Разблокировать', exact: true }).click()
+        await page.getByRole('heading', { name: 'Хранилище', exact: true }).waitFor({ state: 'attached', timeout: 12000 })
         if (commitBeforeRefresh) {
           assert.equal(interruptedStatus, 201, 'the first write must have committed before losing the response')
           await page.getByText('Предыдущая запись найдена в хранилище.', { exact: true }).waitFor({ timeout: 12000 })
@@ -197,6 +196,86 @@ async function run() {
       await page.getByRole('button', { name: 'Закрыть администрирование' }).click()
       const generated = await page.locator('.secret-reveal').textContent()
       assert(generated?.length, 'fixture generated an empty password')
+      step = 'reload authenticated tab without master password or TOTP'
+      await page.waitForFunction(() => window.name.startsWith('passgen-reload:'))
+      const requestStart = statuses.length
+      await page.reload()
+      await page.getByRole('heading', { name: 'Хранилище', exact: true }).waitFor({ state: 'attached', timeout: 12000 })
+      await page.getByRole('button', { name: /example\.test/ }).first().click({ timeout: 12000 })
+      const resumed = await page.getByRole('button', { name: 'Показать пароль' }).textContent({ timeout: 12000 })
+      assert.equal(resumed, generated, 'reload must preserve access to the same encrypted vault')
+      assert(statuses.slice(requestStart).some(([m,p,s]) => m === 'POST' && p.endsWith('/session/wrap') && s === 200))
+      assert(!statuses.slice(requestStart).some(([m,p]) => m === 'POST' && /\/(login\/|totp\/verify$)/.test(p)), 'reload must not perform sign-in again')
+      console.log(`${prefix || '/'}: Docker + Chrome resumed vault after reload with no login or TOTP`)
+      if (process.env.PASSGEN_DRILL_TRANSFER === '1') {
+        // Server deletion must be observed even if this tab still shows the old row.
+        step = 'download unencrypted JSON'
+        const openTransfer = () => page.getByRole('button', { name: 'Импорт и экспорт', exact: true }).click()
+        const transfer = page.getByRole('dialog', { name: 'Импорт и экспорт' })
+        const closeTransfer = () => transfer.getByRole('button', { name: 'Закрыть импорт и экспорт' }).click()
+        const download = async name => {
+          const [event] = await Promise.all([page.waitForEvent('download', { timeout: 12_000 }), transfer.getByRole('button', { name, exact: true }).click({ timeout: 5_000 })])
+          assert.equal(await event.failure(), null)
+          return event
+        }
+        await openTransfer()
+        await transfer.getByLabel('Формат', { exact: true }).selectOption('json')
+        await transfer.getByText('Я понимаю риск открытого файла', { exact: true }).click()
+        const exported = await download('Скачать пароли')
+        assert(exported.suggestedFilename().endsWith('.json'))
+        const checks = JSON.parse(readFileSync(await exported.path(), 'utf8'))
+        assert(Array.isArray(checks) && checks.length === 1 && checks[0].password === generated, 'JSON must contain the same generated password')
+        await exported.delete()
+        step = 'download AES ZIP'
+        await transfer.getByText('Защитить паролем (AES ZIP)', { exact: true }).click()
+        await transfer.getByLabel('Пароль архива', { exact: true }).fill('Archive-fixture-passphrase')
+        await transfer.getByLabel('Повторите пароль архива').fill('Archive-fixture-passphrase')
+        const zip = await download('Скачать пароли')
+        assert(zip.suggestedFilename().endsWith('.zip'))
+        const zipBytes = readFileSync(await zip.path())
+        assert(zipBytes.subarray(0, 4).equals(Buffer.from('504b0304', 'hex')) && (zipBytes.readUInt16LE(6) & 1) === 1)
+        assert(!zipBytes.includes(Buffer.from(generated)), 'the ZIP must not contain the plaintext password')
+        await zip.delete()
+        step = 'download same-vault backup'
+        await transfer.getByRole('button', { name: 'Копия .passgen', exact: true }).click()
+        const backup = await download('Скачать .passgen')
+        const backupFile = join(scratch, 'fixture.passgen')
+        await backup.saveAs(backupFile)
+        await backup.delete()
+        await closeTransfer()
+
+        step = 'remove a record from a disposable copy while the tab retains the old list'
+        // Change only a stopped synthetic copy. Age the create receipt to model
+        // a deletion whose retry-protection window has already expired.
+        docker(['stop', '--timeout', '15', name])
+        docker(['cp', `${name}:/var/lib/passgen/.`, join(scratch, 'transfer-source')])
+        docker(['rm', name])
+        const fixture = join(scratch, 'transfer.db')
+        execFileSync('sqlite3', ['-batch', '-bail', join(scratch, 'transfer-source/passgen.db'), `.backup "${fixture}"`])
+        execFileSync('sqlite3', ['-batch', '-bail', fixture, 'DELETE FROM vault_items; UPDATE vault_create_intents SET expires_at = 0;'])
+        docker(['volume', 'create', transferVolume])
+        docker(['run', '--pull=never', '--rm', '--network', 'none',
+          '--mount', `type=bind,source=${fixture},target=/snapshot.db,readonly`,
+          '--mount', `type=volume,source=${transferVolume},target=/data`, helper,
+          'sh', '-ec', 'install -o 65532 -g 65532 -m 0700 -d /data; install -o 65532 -g 65532 -m 0600 /snapshot.db /data/passgen.db'])
+        start(transferVolume)
+        await waitReady()
+        step = 'confirm master and restore encrypted record'
+        await page.getByRole('button', { name: /example\.test/ }).first().waitFor({ timeout: 12000 })
+        await openTransfer()
+        await transfer.getByRole('button', { name: 'Импорт .passgen', exact: true }).click()
+        await transfer.getByLabel('Файл .passgen').setInputFiles(backupFile)
+        await transfer.getByLabel('Текущий мастер-пароль').fill(fixturePassword)
+        await transfer.getByRole('button', { name: 'Восстановить записи' }).click()
+        await transfer.getByRole('status').filter({ hasText: 'Добавлено: 1.' }).waitFor({ timeout: 12000 })
+        await transfer.getByLabel('Текущий мастер-пароль').fill(fixturePassword)
+        await transfer.getByRole('button', { name: 'Восстановить записи' }).click()
+        await transfer.getByRole('status').filter({ hasText: 'Пропущено: 1.' }).waitFor({ timeout: 12000 })
+        await closeTransfer()
+        await page.getByRole('button', { name: /example\.test/ }).first().click({ timeout: 12000 })
+        assert(await page.getByRole('button', { name: 'Показать пароль' }).textContent() === generated, 'import must preserve generated password')
+        console.log(`${prefix || '/'}: Chromium exported JSON and AES ZIP, restored .passgen and skipped an exact re-import`)
+      }
       step = 'capture stopped SQLite snapshot'
       const restoreStarted = performance.now()
       docker(['stop', '--timeout', '15', name])

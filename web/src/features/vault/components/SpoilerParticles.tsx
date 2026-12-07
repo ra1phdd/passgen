@@ -5,7 +5,7 @@ interface SpoilerParticlesProps {
 }
 
 export function SpoilerParticles({ revealed }: SpoilerParticlesProps) {
-  const containerRef = useRef<HTMLDivElement>(null)
+  const containerRef = useRef<HTMLSpanElement>(null)
 
   useEffect(() => {
     const container = containerRef.current
@@ -18,7 +18,7 @@ export function SpoilerParticles({ revealed }: SpoilerParticlesProps) {
     const particleCount = 70 + Math.floor(Math.random() * 11)
 
     for (let i = 0; i < particleCount; i++) {
-      const particle = document.createElement('div')
+      const particle = document.createElement('span')
       particle.className = 'spoiler-particle'
 
       const core = document.createElement('span')
@@ -54,5 +54,5 @@ export function SpoilerParticles({ revealed }: SpoilerParticlesProps) {
     }
   }, [])
 
-  return <div ref={containerRef} className="spoiler-particles" />
+  return <span ref={containerRef} className="spoiler-particles" aria-hidden="true" />
 }

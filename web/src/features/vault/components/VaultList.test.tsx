@@ -27,6 +27,23 @@ const item: VaultItem = {
 }
 
 describe('VaultList keyboard navigation', () => {
+  it.each([[true, true], [true, false], [false, true], [false, false]])('shows only enabled rules (digits %s, symbols %s)', (digits, symbols) => {
+    const container = document.createElement('div')
+    document.body.append(container)
+    containers.push(container)
+    const root = createRoot(container)
+    roots.push(root)
+    const row = { ...item, rules: { length: 18, digits, symbols } }
+
+    act(() => root.render(<VaultList items={[row]} selectedId={null} onSelect={vi.fn()} />))
+
+    const rules = container.querySelector('[role="img"]')
+    expect(rules?.querySelector('.item-length')?.textContent).toBe('18')
+    expect(rules?.getAttribute('aria-label')).toBe(`Длина: 18${digits ? ', цифры' : ''}${symbols ? ', спецсимволы' : ''}`)
+    expect(!!rules?.querySelector('[title="Цифры"] svg')).toBe(digits)
+    expect(!!rules?.querySelector('[title="Спецсимволы"] svg')).toBe(symbols)
+  })
+
   it('announces which vault item is selected', () => {
     const container = document.createElement('div')
     document.body.append(container)

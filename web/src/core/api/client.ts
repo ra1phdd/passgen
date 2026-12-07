@@ -1,7 +1,7 @@
 // API client with CSRF and base path support
 
 type ApiError = Error & { status?: number; code?: string }
-const requestTimeoutMs = 25_000
+const defaultRequestTimeoutMs = 25_000
 
 let unauthorizedHandler: { notify: () => void; session: () => number } | null = null
 
@@ -25,7 +25,7 @@ function getBasePath() {
 
 const BASE_PATH = getBasePath()
 
-export async function api(path: string, init: RequestInit = {}, { notifyUnauthorized = true } = {}) {
+export async function api(path: string, init: RequestInit = {}, { notifyUnauthorized = true, timeoutMs = defaultRequestTimeoutMs } = {}) {
   const unauthorized = notifyUnauthorized ? unauthorizedHandler : null
   const requestSession = unauthorized?.session()
   const fullPath = BASE_PATH + path
@@ -47,7 +47,7 @@ export async function api(path: string, init: RequestInit = {}, { notifyUnauthor
     if (signal.aborted) return
     timedOut = true
     controller.abort()
-  }, requestTimeoutMs)
+  }, timeoutMs)
   const method = (init.method || 'GET').toUpperCase()
   try {
     if (callerSignal?.aborted) abortFromCaller()

@@ -29,6 +29,16 @@
     margin-top: var(--space-4);
   }
 
+  > .text-button:has(+ .text-button),
+  > .text-button + .text-button {
+    display: block;
+    margin-inline: auto;
+  }
+
+  > .text-button + .text-button {
+    margin-top: var(--space-2);
+  }
+
   .field-hint,
   .field-error {
     display: block;

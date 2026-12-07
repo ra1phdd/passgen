@@ -47,6 +47,10 @@ func (m *mockRepository) CreateItem(context.Context, string, sqlite.Item) (strin
 	panic("unexpected create")
 }
 
+func (m *mockRepository) ImportItems(context.Context, string, []sqlite.Item) (sqlite.VaultImportResult, error) {
+	panic("unexpected import")
+}
+
 func (m *mockRepository) UpdateItem(context.Context, string, sqlite.Item) (string, error) {
 	panic("unexpected update")
 }

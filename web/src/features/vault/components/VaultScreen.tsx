@@ -1,9 +1,12 @@
 import React, { useState } from 'react'
-import { Plus, Search, LogOut, Settings2, ShieldCheck, KeyRound, X, LoaderCircle } from 'lucide-react'
+import { Plus, Search, LogOut, Settings2, ShieldCheck, KeyRound, X, LoaderCircle, ArrowDownUp } from 'lucide-react'
 import { VaultList } from './VaultList'
 import { DetailPanel } from './DetailPanel'
 import { CreatePasswordModal } from './CreatePasswordModal'
+import { VaultTransferDialog } from './VaultTransferDialog'
 import { useVault, type VaultItem } from '../hooks/useVault'
+import { vaultAPI } from '../../../core/api/vault'
+import { buildVaultBackup, openVaultBackup } from '../transfer/vaultBackup'
 import { defaultRules as getDefaultRules, type PasswordRules } from '../../../generator'
 import { useNotifications } from '../../../shared/hooks/useNotifications'
 import { useToastContext } from '../../../shared/context/ToastContext'
@@ -88,6 +91,7 @@ export function VaultScreen({
   })
 
   const [createOpen, setCreateOpen] = useState(false)
+  const [transferOpen, setTransferOpen] = useState(false)
   const [recoveryError, setRecoveryError] = useState('')
   const [createId, setCreateId] = useState<string | null>(null)
   const createIdRef = React.useRef<string | null>(null)
@@ -115,6 +119,27 @@ export function VaultScreen({
   const vaultDialogBlocked = isVaultDialogBlocked()
   const incomplete = !!loadError || unreadableCount > 0
   const createDisabled = loading || vaultDialogBlocked || !!recovery || (incomplete && !unconfirmedCreate)
+  const transferDisabled = loading || incomplete || !!recovery || unconfirmedCreate || vaultDialogBlocked || createOpen || !!pendingDelete || savingRules
+
+  function transferScope(signal: AbortSignal) {
+    const isCurrent = () => !signal.aborted && (isSessionCurrent?.() ?? true)
+    if (!isCurrent()) throw new Error('Сеанс завершён. Откройте хранилище снова.')
+    return { vaultKey, userID: user.id, isCurrent }
+  }
+
+  function downloadFile(blob: Blob, filename: string, signal: AbortSignal) {
+    transferScope(signal)
+    const url = URL.createObjectURL(blob)
+    const link = document.createElement('a')
+    link.href = url
+    link.download = filename
+    document.body.append(link)
+    try { link.click() } finally {
+      link.remove()
+      // The browser may start reading the URL after the click handler returns.
+      setTimeout(() => URL.revokeObjectURL(url), 1_000)
+    }
+  }
 
   const writeVaultRoute = (next: VaultRoute, replace = false) => {
     const position: VaultPosition = { owner: user.id, key: crypto.randomUUID() }
@@ -396,6 +421,10 @@ export function VaultScreen({
         </div>
         <div className="top-actions">
           <span className="user-chip" title={user.username}>{user.username}</span>
+          <button type="button" className="icon-button" title="Импорт и экспорт" aria-label="Импорт и экспорт"
+            disabled={transferDisabled} onClick={() => setTransferOpen(true)}>
+            <ArrowDownUp size={17} />
+          </button>
           {!user.totp_enabled && (
             <button className="icon-button totp-setup-action" title="Настроить TOTP" aria-label="Настроить TOTP" onClick={onStartTOTP} disabled={totpSetupLoading}>
               {totpSetupLoading ? (
@@ -415,12 +444,19 @@ export function VaultScreen({
       </header>
 
       <section className="workspace" aria-labelledby="vault-title">
-        <div className="intro">
-          <div>
-            <h1 id="vault-title" tabIndex={-1}>Хранилище</h1>
-            <p></p>
-          </div>
-          <button className="primary create-button" ref={primaryCreateRef} onClick={openCreate} disabled={createDisabled}>
+        <h1 className="vault-title" id="vault-title" tabIndex={-1}>Хранилище</h1>
+        <div className="toolbar">
+          <label className="search">
+            <Search size={16} />
+            <input
+              ref={searchRef}
+              aria-label="Поиск"
+              placeholder="Поиск"
+              value={query}
+              onChange={(e) => changeQuery(e.target.value)}
+            />
+          </label>
+          <button type="button" className="primary create-button" ref={primaryCreateRef} onClick={openCreate} disabled={createDisabled}>
             <Plus size={17} />
             Создать
           </button>
@@ -469,19 +505,6 @@ export function VaultScreen({
           </div>
         )}
 
-        <div className="toolbar">
-          <label className="search">
-            <Search size={16} />
-            <input
-              ref={searchRef}
-              aria-label="Поиск"
-              placeholder="Поиск"
-              value={query}
-              onChange={(e) => changeQuery(e.target.value)}
-            />
-          </label>
-        </div>
-
         <div className="vault-search-status" role="status">{noMatches ? 'Не найдено. Измените запрос.' : ''}</div>
         {filtered.length === 0 && !selected ? (
           <div className="empty">
@@ -523,6 +546,33 @@ export function VaultScreen({
           </div>
         )}
       </section>
+
+      {transferOpen && !vaultDialogBlocked && (
+        <VaultTransferDialog onClose={() => setTransferOpen(false)}
+          exportPasswords={async (options, signal) => {
+            const scope = transferScope(signal)
+            const { buildPasswordExport } = await import('../transfer/passwordExport')
+            const file = await buildPasswordExport({ ...options, ...scope, entries: items })
+            downloadFile(file.blob, file.filename, signal)
+          }}
+          exportBackup={async (signal) => {
+            const blob = await buildVaultBackup({ ...transferScope(signal), entries: items })
+            downloadFile(blob, 'passgen-vault.passgen', signal)
+          }}
+          importBackup={async ({ file, master }, signal) => {
+            const scope = transferScope(signal)
+            const incoming = await openVaultBackup({ ...scope, blob: file })
+            const { confirmVaultMaster } = await import('../../auth/hooks/confirmVaultMaster')
+            const proof = await confirmVaultMaster({ ...transferScope(signal), master, username: user.username, csrfToken })
+            transferScope(signal)
+            try {
+              // The list in this tab may be stale; classify every ID in the server transaction.
+              return await vaultAPI.importItems(incoming, { csrf: csrfToken, proof, signal })
+            } finally {
+              if (scope.isCurrent()) await loadVault()
+            }
+          }} />
+      )}
 
       {createId && (
         <CreatePasswordModal

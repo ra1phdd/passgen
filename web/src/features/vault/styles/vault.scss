@@ -99,41 +99,7 @@
   white-space: nowrap;
 }
 
-/* Intro Section — Vault Door aesthetic */
-.intro {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: var(--space-5);
-  justify-content: space-between;
-  margin-bottom: var(--space-10);
-  padding: var(--space-8);
-  border: var(--border-width-emphasis) solid var(--color-border);
-  border-radius: var(--radius-md);
-  background: var(--color-surface);
-
-  > div {
-    flex: 1;
-    min-width: 0;
-  }
-
-  h1 {
-    font-size: clamp(var(--text-xl), 4vw, var(--text-2xl));
-    text-transform: uppercase;
-    letter-spacing: 0.02em;
-  }
-
-  p {
-    font-size: var(--text-xs);
-    color: var(--color-text-secondary);
-    max-width: 32rem;
-    text-transform: uppercase;
-    letter-spacing: 0.05em;
-  }
-}
-
 .create-button {
-  margin: auto 0;
   flex-shrink: 0;
 }
 
@@ -150,6 +116,7 @@
   align-items: center;
   gap: var(--space-2);
   flex: 1;
+  min-width: 0;
   height: var(--height-input);
   padding: 0 var(--space-3);
   background: var(--color-bg);
@@ -170,6 +137,7 @@
 
   input {
     flex: 1;
+    min-width: 0;
     height: 100%;
     border: 0;
     outline: 0;
@@ -200,7 +168,7 @@
 .item-row {
   display: grid;
   width: 100%;
-  grid-template-columns: auto 1fr 3rem auto;
+  grid-template-columns: auto minmax(0, 1fr) auto;
   align-items: center;
   gap: var(--space-3);
   padding: var(--space-2) var(--space-3);
@@ -279,10 +247,34 @@
   }
 }
 
+.item-rules {
+  display: grid;
+  grid-template-columns: auto repeat(2, 15px);
+  align-items: center;
+  gap: var(--space-1);
+  color: var(--color-text-secondary);
+
+  > span {
+    grid-row: 1;
+  }
+
+  svg {
+    display: block;
+  }
+}
+
+.item-rule-digits {
+  grid-column: 2;
+}
+
+.item-rule-symbols {
+  grid-column: 3;
+}
+
 .item-length {
+  grid-column: 1;
   font-size: var(--text-2xs);
   font-variant-numeric: tabular-nums;
-  color: var(--color-text-tertiary);
   text-align: right;
 }
 
@@ -298,6 +290,7 @@
   margin-bottom: var(--space-3);
 }
 
+.vault-title,
 .vault-search-status {
   position: absolute;
   width: 1px;
@@ -354,15 +347,6 @@
     height: 2.5rem;
     padding: 0 var(--space-4);
   }
-
-  .intro {
-    flex-direction: row;
-    align-items: center;
-    justify-content: space-between;
-    gap: var(--space-5);
-    margin-bottom: var(--space-6);
-    padding: var(--space-6);
-  }
 }
 
 @media (max-width: 480px) {
@@ -370,17 +354,5 @@
     grid-template-columns: auto 1fr 2.5rem auto;
     gap: var(--space-2);
     padding: var(--space-2);
-  }
-}
-
-@media (max-width: 360px) {
-  .intro {
-    flex-direction: column;
-    align-items: center;
-    text-align: center;
-
-    > div {
-      flex: 0 1 auto;
-    }
   }
 }

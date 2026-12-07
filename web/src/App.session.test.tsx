@@ -40,7 +40,7 @@ function mockHTTP(currentUser = user, serve?: (path: string, method: string) => 
     const method = init?.method ?? 'GET'
     const response = serve?.(path, method)
     if (response) return response
-    if (path === '/api/me') return Response.json({ user: currentUser, mfa_verified: true })
+    if (path === '/api/me?touch=0') return Response.json({ user: currentUser, mfa_verified: true })
     if (path === '/api/auth/login/start') return Response.json({ transaction: 'server-flow', message: 'start-fixture' })
     if (path === '/api/auth/login/finish') {
       return Response.json({ user: currentUser, envelope: fixture.envelope, csrf_token: 'csrf-fixture', mfa_verified: true, session: sessionDeadline() })
@@ -103,6 +103,8 @@ afterEach(() => {
   root = undefined
   container.remove()
   window.history.replaceState(null, '')
+  window.name = ''
+  window.sessionStorage.clear()
   vi.useRealTimers()
   vi.unstubAllGlobals()
   vi.restoreAllMocks()
@@ -122,6 +124,43 @@ function mockOpaque() {
 }
 
 describe('local vault lifetime', () => {
+  it('renews the confirmed idle deadline on visible, trusted input without polling activity', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] })
+    const started = Date.now()
+    let seen = started
+    const requests = mockHTTP(user, (path, method) => {
+      if (path === '/api/auth/session/activity' && method === 'POST') seen = Date.now()
+      if (path === '/api/auth/session/activity' || path === '/api/auth/session') {
+        return Response.json({ ...sessionDeadline(started + 3 * localIdleMs - Date.now(), seen + localIdleMs - Date.now()), idle_timeout_ms: localIdleMs })
+      }
+    })
+    const addListener = vi.spyOn(window, 'addEventListener')
+    const realInput = () => {
+      const receive = [...addListener.mock.calls].reverse().find(([type, , options]) => type === 'pointerdown' && options === true)?.[1]
+      if (typeof receive !== 'function') throw new Error('Missing capture listener')
+      receive({ isTrusted: true } as Event)
+    }
+    mockOpaque()
+    await mountApp()
+    await unlock()
+    const activity = () => requests.mock.calls.filter(([path]) => path === '/api/auth/session/activity')
+
+    await act(async () => vi.advanceTimersByTimeAsync(localIdleMs / 2))
+    act(() => window.dispatchEvent(new Event('pointerdown')))
+    expect(activity()).toHaveLength(0)
+    await act(async () => realInput())
+    expect(activity()).toHaveLength(1)
+    const init = activity()[0][1]
+    expect(init?.method).toBe('POST')
+    expect(JSON.parse(String(init?.body))).toEqual({ session_id: 'server-session' })
+
+    await act(async () => vi.advanceTimersByTimeAsync(localIdleMs - 1))
+    expect(container.querySelector('h1')?.textContent).toBe('Хранилище')
+    expect(activity()).toHaveLength(1)
+    await act(async () => vi.advanceTimersByTimeAsync(1))
+    expect(container.querySelector('h1')?.textContent).toBe('Разблокируйте хранилище')
+  })
+
   it('does not open a vault when login delivers its deadline after it has already elapsed', async () => {
     vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] })
     let finishLogin!: () => void
@@ -338,13 +377,116 @@ describe('local vault lifetime', () => {
   })
 })
 
+describe('same-tab vault continuation', () => {
+  function browserNavigation(type: PerformanceNavigationTiming['type']) {
+    Object.defineProperty(window.performance, 'getEntriesByType', {
+      configurable: true, value: () => [{ type }],
+    })
+  }
+
+  it('opens only after the server authorizes the encrypted handoff after reload', async () => {
+    vi.useFakeTimers({ toFake: ['Date', 'performance', 'setTimeout', 'clearTimeout'] })
+    const member = { ...user, totp_enabled: true }
+    const wrapKey = encodeBase64(new Uint8Array(32).fill(42))
+    let resume = false
+    let deliverWrappingAccess!: () => void
+    const requests = mockHTTP(member, (path, method) => {
+      if (path === '/api/auth/session/wrap' && method === 'POST') {
+        const reply = () => Response.json({ user: member, mfa_verified: true, key: wrapKey, session: sessionDeadline() })
+        if (!resume) return reply()
+        return new Promise((resolve) => { deliverWrappingAccess = () => resolve(reply()) })
+      }
+    })
+    const encryptions = vi.spyOn(webcrypto.subtle, 'encrypt')
+    try {
+      browserNavigation('navigate')
+      mockOpaque()
+      await mountApp()
+      await unlock()
+      await until(() => encryptions.mock.results.length === 1)
+      await act(async () => { await encryptions.mock.results[0].value })
+      act(() => window.dispatchEvent(new Event('pagehide')))
+      expect(container.textContent).not.toContain(domain)
+      expect(window.sessionStorage.length).toBe(1)
+      const saved = window.sessionStorage.getItem(window.sessionStorage.key(0)!)!
+      expect(saved).not.toContain(fixture.exportKey)
+      expect(saved).not.toContain(encodeBase64(new Uint8Array(32).fill(7)))
+      expect(saved).not.toContain(wrapKey)
+      expect(saved).not.toContain(window.name.slice('passgen-reload:'.length))
+      const { localUntil } = JSON.parse(saved)
+
+      act(() => root?.unmount())
+      await act(async () => vi.advanceTimersByTimeAsync(localIdleMs / 2))
+      resume = true
+      browserNavigation('reload')
+      window.passgenOpaque!.loginStart = vi.fn()
+      await mountApp()
+      await until(() => Boolean(deliverWrappingAccess))
+      expect(container.textContent).not.toContain(domain)
+      await act(async () => deliverWrappingAccess())
+      await until(() => Boolean(container.querySelector('.item-row')))
+      expect(container.querySelector('.item-row')?.textContent).toContain(domain)
+      expect(window.passgenOpaque!.loginStart).not.toHaveBeenCalled()
+      expect(requests.mock.calls.filter(([path]) => path === '/api/auth/session/activity')).toHaveLength(0)
+      expect(window.sessionStorage.length).toBe(0)
+      await act(async () => vi.advanceTimersByTimeAsync(localUntil - Date.now() - 1))
+      expect(container.querySelector('h1')?.textContent).toBe('Хранилище')
+      await act(async () => vi.advanceTimersByTimeAsync(1))
+      expect(container.querySelector('h1')?.textContent).toBe('Разблокируйте хранилище')
+    } finally {
+      Reflect.deleteProperty(window.performance, 'getEntriesByType')
+    }
+  })
+  it.each(['new document', 'missing tab marker', 'expired', 'tampered', 'revoked', 'different session', 'unverified MFA'] as const)(
+    'falls back to a locked vault for %s', async (failure) => {
+      const member = { ...user, totp_enabled: true }
+      const wrapKey = encodeBase64(new Uint8Array(32).fill(42))
+      let reloading = false
+      const requests = mockHTTP(member, (path, method) => {
+        if (path !== '/api/auth/session/wrap' || method !== 'POST') return
+        if (reloading && failure === 'revoked') return new Response(null, { status: 401 })
+        return Response.json({ user: member, key: wrapKey, mfa_verified: !(reloading && failure === 'unverified MFA'),
+          session: sessionDeadline(undefined, undefined, reloading && failure === 'different session' ? 'replacement' : 'server-session') })
+      })
+      const encryptions = vi.spyOn(webcrypto.subtle, 'encrypt')
+      try {
+        browserNavigation('navigate')
+        mockOpaque()
+        await mountApp()
+        await unlock()
+        await until(() => encryptions.mock.results.length === 1)
+        await act(async () => { await encryptions.mock.results[0].value })
+        act(() => window.dispatchEvent(new Event('pagehide')))
+        expect(window.sessionStorage.length).toBe(1)
+        const key = window.sessionStorage.key(0)!
+        const saved = JSON.parse(window.sessionStorage.getItem(key)!)
+        if (failure === 'missing tab marker') window.name = ''
+        if (failure === 'expired') window.sessionStorage.setItem(key, JSON.stringify({ ...saved, localUntil: Date.now() - 1 }))
+        if (failure === 'tampered') window.sessionStorage.setItem(key, JSON.stringify({ ...saved, localUntil: saved.localUntil + 1000 }))
+
+        act(() => root?.unmount())
+        reloading = true
+        browserNavigation(failure === 'new document' ? 'navigate' : 'reload')
+        await mountApp()
+        await until(() => container.querySelector('h1')?.textContent === 'Разблокируйте хранилище')
+        expect(container.textContent).not.toContain(domain)
+        const wrapCalls = requests.mock.calls.filter(([path]) => path === '/api/auth/session/wrap')
+        expect(wrapCalls).toHaveLength(['new document', 'missing tab marker', 'expired'].includes(failure) ? 1 : 2)
+        expect(window.sessionStorage.length).toBe(0)
+      } finally {
+        Reflect.deleteProperty(window.performance, 'getEntriesByType')
+      }
+    },
+  )
+})
+
 describe('OPAQUE transaction cleanup', () => {
   it('discards a session discovery result that arrives after local cleanup', async () => {
     let deliverOldSession!: (response: Response) => void
     const oldSession = new Promise<Response>((resolve) => { deliverOldSession = resolve })
     let hasStaleLookup = true
     mockHTTP(user, (path) => {
-      if (path === '/api/me') {
+      if (path === '/api/me?touch=0') {
         if (hasStaleLookup) return oldSession
         return Response.json({ error: 'sign in required' }, { status: 401 })
       }
@@ -422,7 +564,7 @@ describe('persisted vault create and session lifecycle', () => {
 
     act(() => root?.unmount())
     mockHTTP(user, (path) => {
-      if (path === '/api/me') return new Response(null, { status: 401 })
+      if (path === '/api/me?touch=0') return new Response(null, { status: 401 })
       if (path === '/api/setup/status') return Response.json({ setup_required: false })
     })
     await mountApp()

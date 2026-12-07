@@ -1,5 +1,5 @@
 import React from 'react'
-import { Plus, Clipboard, X } from 'lucide-react'
+import { Plus, Clipboard, RefreshCw, X } from 'lucide-react'
 import { useAdmin, type AdminTab } from '../hooks/useAdmin'
 import type { User } from '../../../core/api/auth'
 import { useFocusTrap } from '../../../shared/hooks/useFocusTrap'
@@ -46,6 +46,7 @@ export function AdminModal({ currentUser, csrfToken, onClose, onCurrentSessionRe
   } = useAdmin(csrfToken, handleSuccess, readAdminTab())
   const loadList = list.load
   const loading = list.loading || (creating && (activeTab === 'users' || activeTab === 'invitations'))
+  const refreshLabel = list.error ? 'Повторить загрузку' : 'Обновить список'
 
   React.useLayoutEffect(() => {
     onIssuingInvitation?.(creating)
@@ -96,15 +97,28 @@ export function AdminModal({ currentUser, csrfToken, onClose, onCurrentSessionRe
       >
         <div className="modal-heading">
           <h2 id="admin-modal-title">Администрирование</h2>
-          <button
-            className="icon-button modal-close"
-            type="button"
-            aria-label="Закрыть администрирование"
-            disabled={creating}
-            onClick={onClose}
-          >
-            <X size={16} />
-          </button>
+          <div className="admin-heading-actions">
+            <button
+              className="icon-button"
+              type="button"
+              aria-label={refreshLabel}
+              title={refreshLabel}
+              disabled={list.loading || mutating || (!list.loaded && !list.error)}
+              onClick={() => void (list.error ? list.retry() : list.load(true))}
+            >
+              <RefreshCw size={16} />
+            </button>
+            <button
+              className="icon-button modal-close"
+              type="button"
+              aria-label="Закрыть администрирование"
+              data-dialog-initial-focus
+              disabled={creating}
+              onClick={onClose}
+            >
+              <X size={16} />
+            </button>
+          </div>
         </div>
         <p className="muted">Управляйте пользователями, приглашениями и активными сессиями.</p>
         {error && <p className="error" role="alert">{error}</p>}
@@ -139,16 +153,11 @@ export function AdminModal({ currentUser, csrfToken, onClose, onCurrentSessionRe
         </div>
 
         {list.error && <p className="error" role="alert">Не удалось загрузить список. {list.error}</p>}
-        {(list.loaded || list.error) && (
-          <div className="admin-refresh">
-            <button type="button" className="text-button" onClick={() => void (list.error ? list.retry() : list.load(true))} disabled={list.loading || mutating}>
-              {list.error ? 'Повторить загрузку' : 'Обновить список'}
+        {list.loaded && list.nextCursor && !list.error && (
+          <div className="admin-pagination">
+            <button type="button" className="text-button" onClick={() => void list.loadMore()} disabled={list.loading || mutating}>
+              Загрузить ещё
             </button>
-            {list.nextCursor && !list.error && (
-              <button type="button" className="text-button" onClick={() => void list.loadMore()} disabled={list.loading || mutating}>
-                Загрузить ещё
-              </button>
-            )}
           </div>
         )}
 
@@ -185,13 +194,12 @@ export function AdminModal({ currentUser, csrfToken, onClose, onCurrentSessionRe
                 <div className="admin-row" key={user.id}>
                   <span>
                     <strong>{user.username}</strong>
-                    <small>
+                    <small className="admin-user-status">
                       {user.role} · {user.status}
                     </small>
+                    {user.id === currentUser.id && <small className="admin-self-note">Свою учётную запись нельзя заблокировать или удалить</small>}
                   </span>
-                  {user.id === currentUser.id ? (
-                    <small>Свою учётную запись нельзя заблокировать или удалить</small>
-                  ) : (
+                  {user.id !== currentUser.id && (
                     <span>
                       <button className="text-button" onClick={() => blockUser(user)} disabled={loading || mutating}>
                         {user.status === 'active' ? 'Заблокировать' : 'Разблокировать'}

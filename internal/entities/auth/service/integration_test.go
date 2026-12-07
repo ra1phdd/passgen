@@ -471,6 +471,7 @@ func TestAuthFlow_UserDeletion(t *testing.T) {
 		Nonce:      []byte("nonce"),
 		Ciphertext: []byte("ciphertext"),
 		Version:    1,
+		Revision:   "",
 	}
 	if err := store.Put(ctx, user.ID, item); err != nil {
 		t.Fatal(err)

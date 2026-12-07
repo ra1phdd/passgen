@@ -103,9 +103,13 @@ func New(auth AuthService, store Store, totpService *security.TOTPService, audit
 	h.mux.HandleFunc("POST /api/auth/register/finish", h.registerFinish)
 	h.mux.HandleFunc("POST /api/auth/login/start", h.loginStart)
 	h.mux.HandleFunc("POST /api/auth/login/finish", h.loginFinish)
+	h.mux.HandleFunc("POST "+vaultMasterStartPath, h.vaultMasterStart)
+	h.mux.HandleFunc("POST "+vaultMasterFinishPath, h.vaultMasterFinish)
 	h.mux.HandleFunc("POST /api/auth/totp/verify", h.totpVerify)
 	h.mux.HandleFunc("POST /api/auth/logout", h.logout)
 	h.mux.HandleFunc("GET /api/auth/session", h.sessionStatus)
+	h.mux.HandleFunc("POST "+sessionActivityPath, h.sessionActivity)
+	h.mux.HandleFunc("POST "+sessionWrapPath, h.sessionWrap)
 	h.mux.HandleFunc("GET /api/me", h.me)
 	h.mux.HandleFunc("POST /api/auth/totp/setup", h.totpSetup)
 	h.mux.HandleFunc("POST /api/auth/totp/confirm", h.totpConfirm)
@@ -168,9 +172,19 @@ func (h *Handler) Middleware(next http.Handler) http.Handler {
 			w.WriteHeader(http.StatusNoContent)
 			return
 		}
+		// The vault automatically loads this list after a reload; a read is not user input.
+		if r.URL.Path == "/api/vault/items" && (r.Method == http.MethodGet || r.Method == http.MethodHead) {
+			user, session, ok := h.inspectSession(w, r)
+			if !ok {
+				return
+			}
+			r = r.WithContext(service.WithVerifiedSession(r.Context(), user, session))
+		}
 		publicMutation := strings.HasPrefix(r.URL.Path, "/api/auth/login/") || strings.HasPrefix(r.URL.Path, "/api/auth/register/") || strings.HasPrefix(r.URL.Path, "/api/setup/")
+		vaultImport := r.Method == http.MethodPost && r.URL.Path == vaultImportPath
+		vaultMasterProof := r.URL.Path == vaultMasterStartPath || r.URL.Path == vaultMasterFinishPath
 		if !publicMutation && r.Method != http.MethodGet && r.Method != http.MethodHead {
-			if r.Header.Get("Origin") != h.cfg.PublicOrigin {
+			if r.Header.Get("Origin") != h.cfg.PublicOrigin || ((vaultImport || vaultMasterProof) && h.cfg.PublicOrigin == "") {
 				writeErrorCode(w, http.StatusForbidden, "origin_mismatch", "Origin header is missing or does not match the configured public origin")
 				return
 			}
@@ -179,7 +193,12 @@ func (h *Handler) Middleware(next http.Handler) http.Handler {
 			if r.URL.Path == "/api/auth/totp/verify" {
 				validCSRF = csrf != "" && csrf == cookieValue(r, "totp_csrf")
 			} else if csrf != "" && csrf == cookieValue(r, "csrf") {
-				user, session, err := h.auth.ValidateSession(r.Context(), cookieValue(r, "session"))
+				validate := h.auth.ValidateSession
+				if r.URL.Path == sessionActivityPath || r.URL.Path == sessionWrapPath || vaultMasterProof || vaultImport {
+					// Reject bad proofs and mismatched sessions without recording activity.
+					validate = h.auth.InspectSession
+				}
+				user, session, err := validate(r.Context(), cookieValue(r, "session"))
 				if errors.Is(err, service.ErrInfrastructure) {
 					writeAuthUnavailable(w, r, "validate session for CSRF", err)
 					return
@@ -197,7 +216,14 @@ func (h *Handler) Middleware(next http.Handler) http.Handler {
 			writeErrorCode(w, http.StatusForbidden, "origin_mismatch", "Origin header is missing or does not match the configured public origin")
 			return
 		}
-		r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		if vaultImport {
+			if !h.authorizeVaultImport(w, r) {
+				return
+			}
+			// The vault import decoder applies its own batch-size limit.
+		} else {
+			r.Body = http.MaxBytesReader(w, r.Body, 1<<20)
+		}
 		next.ServeHTTP(w, r)
 	})
 }
@@ -418,7 +444,11 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
-	user, session, ok := h.requireUserSession(w, r)
+	read := h.requireUserSession
+	if r.URL.Query().Get("touch") == "0" {
+		read = h.inspectSession
+	}
+	user, session, ok := read(w, r)
 	if !ok {
 		return
 	}

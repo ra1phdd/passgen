@@ -11,6 +11,8 @@ import { useOpaque } from './useOpaque'
 import { newMasterPasswordError } from './passwordStrength'
 import { humanizeError } from '../../../utils/errors'
 import { clearPendingVaultCreate } from '../../vault/hooks/pendingVaultCreate'
+import { armTabMarker, discardReloadUnlock, importReloadWrappingKey, newTabNonce, openReloadUnlock,
+  saveReloadUnlock, sealReloadUnlock, takeReloadUnlock, type ReloadUnlock, type ReloadWrappingKey } from './reloadUnlock'
 
 const bytesToB64 = (value: ArrayBuffer | Uint8Array) =>
   btoa(String.fromCharCode(...new Uint8Array(value)))
@@ -39,6 +41,7 @@ type VaultKeys = Awaited<ReturnType<typeof openVaultEnvelope>>
 const MAX_TIMER_MS = 2_147_483_647
 const SESSION_CHECK_INTERVAL_MS = 60_000
 const SESSION_CHECK_MIN_GAP_MS = 5_000
+const SESSION_ACTIVITY_MIN_GAP_MS = 30_000
 const readClock = () => ({ wall: Date.now(), monotonic: performance.now() })
 
 type VaultLifetime = { id: string; clock: ReturnType<typeof readClock>; absolute: number; serverIdle: number; localIdle: number; idle: number }
@@ -95,6 +98,8 @@ export function useAuthFlow() {
   const [vaultKeys, setVaultKeys] = useState<VaultKeys | null>(null)
   const vaultKeysRef = useRef<VaultKeys | null>(null)
   const [lifetime, setLifetime] = useState<VaultLifetime | null>(null)
+  const handoffOnPageHide = useRef<(() => boolean) | null>(null)
+  const startupHandoff = useRef<ReloadUnlock | null | undefined>(undefined)
   const vaultKey = vaultKeys?.vaultKey ?? null
 
   const openLocalVault = (keys: VaultKeys, session: SessionDeadline, clock: VaultLifetime['clock']) => {
@@ -120,12 +125,14 @@ export function useAuthFlow() {
     }
   }
 
-  const lockVault = useCallback(() => {
+  const lockVault = useCallback((preserveHandoff = false) => {
     setSessionGeneration(++sessionGenerationRef.current)
     const keys = vaultKeysRef.current
     vaultKeysRef.current = null
     if (keys) clearVaultKeys(keys)
     void clearPersistedUnlock()
+    startupHandoff.current = null
+    if (!preserveHandoff) discardReloadUnlock()
     setVaultKeys(null)
     setLifetime(null)
     setPendingExportKey('')
@@ -136,9 +143,9 @@ export function useAuthFlow() {
     setChallengeCsrf('')
   }, [])
 
-  const clearSession = useCallback((preservePendingCreate = false) => {
+  const clearSession = useCallback((preservePendingCreate = false, preserveHandoff = false) => {
     serverSessionGeneration.current++
-    lockVault()
+    lockVault(preserveHandoff)
     if (!preservePendingCreate) clearPendingVaultCreate()
     submissionInFlight.current = null
     setLoading(false)
@@ -157,6 +164,14 @@ export function useAuthFlow() {
     let statusTimer: ReturnType<typeof setTimeout>
     let request: AbortController | null = null
     let lastCheck: ReturnType<typeof readClock> | null = null
+    let activityRequest: AbortController | null = null
+    let lastActivity: ReturnType<typeof readClock> | null = null
+    let lastApplied = -Infinity
+    let prepared: ReloadUnlock | null = null
+    let wrappingKey: ReloadWrappingKey | null = null
+    let sealing = false
+    let tabNonce = ''
+    const wrapController = new AbortController()
     const isCurrent = () => vaultKeysRef.current === vaultKeys && serverSessionGeneration.current === serverSessionAtRender
     const expired = () => {
       if (!isCurrent()) return true
@@ -167,6 +182,56 @@ export function useAuthFlow() {
     const check = () => {
       clearTimeout(timer)
       if (!expired()) timer = setTimeout(check, Math.min(MAX_TIMER_MS, Math.ceil(timeRemaining(lifetime))))
+    }
+    const prepareHandoff = async () => {
+      if (sealing || !wrappingKey || !user || wrapController.signal.aborted || expired()) return
+      const localUntil = Math.floor(Math.min(lifetime.clock.wall + lifetime.localIdle, Date.now() + lifetime.localIdle - elapsed(lifetime.clock)))
+      if (localUntil <= Date.now()) return
+      if (prepared && localUntil - prepared.localUntil < Math.min(1_000, lifetime.idle / 4)) return
+      sealing = true
+      try {
+        const sealed = await sealReloadUnlock(vaultKeys, wrappingKey, { sessionID: lifetime.id, userID: user.id, tabNonce, localUntil })
+        if (sealed && !wrapController.signal.aborted && isCurrent() && (!prepared || prepared.localUntil < sealed.localUntil)) prepared = sealed
+      } catch {
+        // No continuation is safer than a plaintext fallback.
+      } finally {
+        sealing = false
+      }
+    }
+    const armHandoff = async () => {
+      if (!user || (user.totp_enabled && !mfaVerified) || (!csrf && !getCookieValue('csrf'))) return
+      try {
+        tabNonce = newTabNonce()
+        const grant = await authAPI.sessionWrap({ sessionID: lifetime.id, tabNonce }, wrapController.signal)
+        if (wrapController.signal.aborted || expired() || grant.user.id !== user.id || grant.session.id !== lifetime.id ||
+            (grant.user.totp_enabled && grant.mfa_verified !== true)) return
+        const key = await importReloadWrappingKey(grant.key)
+        if (wrapController.signal.aborted || expired()) return
+        wrappingKey = key
+        armTabMarker(tabNonce)
+        await prepareHandoff()
+      } catch { /* A missing wrapping grant does not change ordinary authentication. */ }
+    }
+    handoffOnPageHide.current = () => {
+      if (!prepared || expired() || prepared.localUntil <= Date.now()) return false
+      return saveReloadUnlock(prepared)
+    }
+    const applyDeadline = (status: SessionDeadline, clock: VaultLifetime['clock']) => {
+      if (expired() || clock.monotonic < lastApplied) return
+      const next = sessionLifetime(status, clock)
+      if (!next) return
+      if (next.id !== lifetime.id) {
+        clearSession()
+        return
+      }
+      const age = elapsed(lifetime.clock)
+      const latency = elapsed(clock)
+      lastApplied = clock.monotonic
+      // Neither a status check nor renewal can extend the absolute or local deadline.
+      lifetime.absolute = Math.min(lifetime.absolute, age + next.absolute - latency)
+      lifetime.serverIdle = age + next.serverIdle - latency
+      lifetime.idle = next.idle
+      check()
     }
     const verify = async () => {
       clearTimeout(statusTimer)
@@ -180,26 +245,28 @@ export function useAuthFlow() {
       request = controller
       try {
         const status = await authAPI.sessionStatus(controller.signal)
-        if (controller.signal.aborted || expired()) return
-        const next = sessionLifetime(status, clock)
-        if (!next) return
-        if (next.id !== lifetime.id) {
-          clearSession()
-          return
-        }
-        const age = elapsed(lifetime.clock)
-        const latency = elapsed(clock)
-        // A read can confirm genuine server activity, but never move absolute or local idle expiry out.
-        lifetime.absolute = Math.min(lifetime.absolute, age + next.absolute - latency)
-        lifetime.serverIdle = age + next.serverIdle - latency
-        lifetime.idle = next.idle
-        check()
+        if (!controller.signal.aborted) applyDeadline(status, clock)
       } catch (failure) {
         if (controller.signal.aborted || expired()) return
         if (failure instanceof Error && 'status' in failure && failure.status === 401) clearSession()
         // Offline, throttling or service failure cannot renew any existing deadline.
       } finally {
         if (request === controller) request = null
+      }
+    }
+    const renewOnInput = async () => {
+      if (activityRequest || (lastActivity && elapsed(lastActivity) < Math.min(SESSION_ACTIVITY_MIN_GAP_MS, lifetime.idle / 4))) return
+      const clock = readClock()
+      lastActivity = clock
+      const controller = new AbortController()
+      activityRequest = controller
+      try {
+        const status = await authAPI.sessionActivity(lifetime.id, csrf, controller.signal)
+        if (!controller.signal.aborted) applyDeadline(status, clock)
+      } catch (failure) {
+        if (!controller.signal.aborted && !expired() && failure instanceof Error && 'status' in failure && failure.status === 401) clearSession()
+      } finally {
+        if (activityRequest === controller) activityRequest = null
       }
     }
     const onReturn = () => { void verify() }
@@ -218,10 +285,15 @@ export function useAuthFlow() {
         event.preventDefault()
         event.stopImmediatePropagation()
       } else if (event.isTrusted && document.visibilityState === 'visible') {
+        // The browser shortcut is a reload, not input into the vault.
+        if (event instanceof KeyboardEvent && (event.key === 'F5' || (event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'r')) return
         lifetime.localIdle = elapsed(lifetime.clock) + lifetime.idle
+        check()
+        void renewOnInput()
+        void prepareHandoff()
       }
     }
-    const activityEvents = ['pointerdown', 'keydown', 'click']
+    const activityEvents = ['pointerdown', 'keydown', 'click', 'wheel']
     activityEvents.forEach((type) => window.addEventListener(type, onActivity, true))
     window.addEventListener('focus', onReturn)
     window.addEventListener('pageshow', onReturn)
@@ -231,17 +303,23 @@ export function useAuthFlow() {
     if (document.visibilityState === 'visible' && isCurrent()) {
       statusTimer = setTimeout(onReturn, SESSION_CHECK_INTERVAL_MS)
     }
+    void armHandoff()
     return () => {
       clearTimeout(timer)
       clearTimeout(statusTimer)
       request?.abort()
+      activityRequest?.abort()
+      wrapController.abort()
+      prepared = null
+      wrappingKey = null
+      handoffOnPageHide.current = null
       activityEvents.forEach((type) => window.removeEventListener(type, onActivity, true))
       window.removeEventListener('focus', onReturn)
       window.removeEventListener('pageshow', onReturn)
       window.removeEventListener('online', onReturn)
       document.removeEventListener('visibilitychange', onVisibilityChange)
     }
-  }, [vaultKeys, lifetime, serverSessionAtRender, lockVault, clearSession])
+  }, [vaultKeys, lifetime, serverSessionAtRender, lockVault, clearSession, csrf, user, mfaVerified])
 
   const clearSessionAcrossTabs = useCallback(() => {
     notifySessionCleared()
@@ -262,7 +340,10 @@ export function useAuthFlow() {
   }, [clearSessionAcrossTabs])
 
   useEffect(() => {
-    const handlePageHide = () => clearSession(true)
+    const handlePageHide = (event: PageTransitionEvent) => {
+      const preserve = !event.persisted && !submissionInFlight.current && handoffOnPageHide.current?.() === true
+      clearSession(true, preserve)
+    }
     window.addEventListener('pagehide', handlePageHide)
     const handleStorage = (event: StorageEvent) => {
       if (isSessionClearEvent(event)) clearSession()
@@ -281,11 +362,50 @@ export function useAuthFlow() {
 
   useEffect(() => {
     if (startup !== 'loading') return
-    let active = true
-    const isStartupCurrent = () => active && isSessionCurrent()
+    if (startupHandoff.current === undefined) startupHandoff.current = takeReloadUnlock()
+    const saved = startupHandoff.current
+    const controller = new AbortController()
+    const isStartupCurrent = () => !controller.signal.aborted && isSessionCurrent()
+    const resume = async () => {
+      if (!saved) return false
+      try {
+        const clock = readClock()
+        const grant = await authAPI.sessionWrap(saved, controller.signal)
+        const resumed = sessionLifetime(grant.session, clock)
+        if (!isStartupCurrent() || !resumed || grant.session.id !== saved.sessionID || grant.user.id !== saved.userID ||
+            (grant.user.totp_enabled && grant.mfa_verified !== true)) return false
+        resumed.localIdle = Math.min(resumed.localIdle, saved.localUntil - clock.wall)
+        if (timeRemaining(resumed) <= 0) return false
+        const keys = await openReloadUnlock(saved, await importReloadWrappingKey(grant.key))
+        if (!keys) return false
+        if (!isStartupCurrent() || timeRemaining(resumed) <= 0) {
+          clearVaultKeys(keys)
+          return false
+        }
+        startupHandoff.current = null
+        serverSessionGeneration.current++
+        vaultKeysRef.current = keys
+        setVaultKeys(keys)
+        setLifetime(resumed)
+        setUser(grant.user)
+        setMfaVerified(grant.mfa_verified === true)
+        setUsername(grant.user.username)
+        setCurrentMode('login')
+        setCsrf(getCookieValue('csrf'))
+        return true
+      } catch {
+        return false
+      }
+    }
     const check = async () => {
       try {
-        const session = await authAPI.me({ notifyUnauthorized: false }).catch((failure: unknown) => {
+        if (saved && await resume()) {
+          if (isStartupCurrent()) setStartup('ready')
+          return
+        }
+        if (!isStartupCurrent()) return
+        startupHandoff.current = null
+        const session = await authAPI.me({ notifyUnauthorized: false, passive: true }).catch((failure: unknown) => {
           if (failure instanceof Error && 'status' in failure && failure.status === 401) return null
           throw failure
         })
@@ -308,8 +428,9 @@ export function useAuthFlow() {
         if (isStartupCurrent()) setStartup('error')
       }
     }
-    void check()
-    return () => { active = false }
+    // Let Strict Mode dispose its rehearsal before sending the one-time handoff lookup.
+    void Promise.resolve().then(() => { if (isStartupCurrent()) void check() })
+    return () => controller.abort()
   }, [startupAttempt, isSessionCurrent, startup])
 
   const setMode = useCallback((next: AuthMode) => {

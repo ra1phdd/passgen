@@ -87,6 +87,7 @@ type Service struct {
 	mu                   sync.Mutex
 	pendingRegistrations map[string]pendingRegistration
 	pendingLogins        map[string]pendingLogin
+	vaultMasterAttempts  map[string]vaultMasterAttempt
 	setupToken           string
 	setupTokenExpiresAt  time.Time
 	setupInProgress      bool
@@ -103,6 +104,7 @@ func New(store *sqlite.Repository, opaqueServer *appopaque.Server, cfg Config, l
 		mu:                   sync.Mutex{},
 		pendingRegistrations: make(map[string]pendingRegistration),
 		pendingLogins:        make(map[string]pendingLogin),
+		vaultMasterAttempts:  make(map[string]vaultMasterAttempt),
 		setupToken:           "",
 		setupTokenExpiresAt:  time.Time{},
 		setupInProgress:      false,

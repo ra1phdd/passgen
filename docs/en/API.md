@@ -24,7 +24,7 @@ Registration start accepts `token`, `username`, `message`, and `setup`. Registra
 
 Login start accepts `username` and `message`; login finish accepts `transaction` and `message`. A successful login returns `user`, `csrf_token`, `mfa_verified` and the encrypted vault `envelope`. When TOTP is enabled, login finish first returns `requires_totp: true`, a five-minute `challenge` and a pre-auth `csrf_token`. For `/api/auth/totp/verify`, send `{"challenge":"…","code":"…"}`, the configured `Origin`, the `totp_csrf` cookie and the matching `X-CSRF-Token` header. The proof is bound to the challenge; a new challenge in the same browser replaces the pre-auth cookie without changing the existing session or its `csrf` cookie. Successful verification issues normal session cookies and returns `mfa_verified: true`.
 
-The web client keeps vault unlock material in memory. After a reload, an active server session can identify the account, but the vault is locked until the master password and, when enabled, a TOTP or backup code are provided again.
+Reloading an unlocked vault in the same tab can resume it without a new sign-in. The browser presents an encrypted handoff and checks the existing server session, including MFA where enabled. Without a valid handoff the vault stays locked. Input in the visible vault renews the idle timeout (15 minutes by default); reload and passive status checks do not renew it or extend the absolute session lifetime.
 
 ## Authenticated user endpoints
 
@@ -39,6 +39,9 @@ Authenticated mutations require the configured public `Origin` and an `X-CSRF-To
 | `POST` | `/api/auth/totp/confirm` | Confirm `{"enrollment_id":"…","code":"123456"}` using the same session. |
 | `GET` | `/api/vault/items?limit=64` | Return a page of the caller's encrypted records. Pass `next_cursor` as `cursor` until absent. |
 | `POST` | `/api/vault/items` | Create the record by client-generated `id`; retry the same ID with exactly the same encrypted payload. |
+| `POST` | `/api/auth/vault-import/start` | Start a fresh OPAQUE master-password proof for the current session. |
+| `POST` | `/api/auth/vault-import/finish` | Finish the proof and issue a single-use import grant without replacing the session. |
+| `POST` | `/api/vault/import` | Atomically add missing encrypted records to the current account. Requires the grant in `X-Vault-Import-Proof`. |
 | `PATCH` | `/api/vault/items/{id}` | Replace only the caller's existing record if the supplied `revision` still matches. |
 | `PUT` | `/api/vault/items/{id}` | Legacy upsert; body `id` must match the path. Do not use for conflict-safe edits. |
 | `DELETE` | `/api/vault/items/{id}` | Delete an owner-scoped encrypted record. |
@@ -50,6 +53,8 @@ Session issuance responses (registration, completed login including TOTP, and TO
 Vault records use base64url `nonce` (12 bytes decoded) and `ciphertext` (16–4096 bytes decoded), format `version` 1 (the default), and an ID up to 128 bytes. `revision` is an opaque edit token, not a format version. POST returns a revision with `201`, or `200` for an exact retry; PATCH returns the new revision. `409` means the record or creation attempt has changed: reload rather than overwrite blindly. SQLite enforces up to 10,000 records and a 16 MiB encrypted payload budget per owner without discarding existing records.
 
 A paged GET returns `items`, with `envelope` on the first page, optional `next_cursor`, and optional `unreadable` count for records not safe to return. The legacy GET without paging arguments returns one complete response only if it fits the legacy limits; otherwise it returns `413` with `vault_pagination_required`, never a silent partial list. The backend does not decrypt the vault.
+
+An import sends `{"items":[{"id":"…","version":1,"nonce":"…","ciphertext":"…"}]}` and returns `added`, `skipped`, and `conflicts`. It never overwrites an existing record. A missing ID still protected by a create-retry receipt counts as a conflict until that receipt expires. The grant is bound to the current session, is valid for up to 30 seconds, and is consumed when the server authorizes the request headers, before reading the body. After a lost response, check the vault before retrying and obtain a new proof. The browser verifies the backup locally. The server receives only encrypted records, not the backup file or its keys. The backend allows up to 60 seconds to receive the authorized body and the web app waits up to 95 seconds for the result. If you use your own reverse proxy, allow a 32 MiB request body **only** on the exact import route, including the base path if configured, and forward the headers and body as they arrive, without request buffering.
 
 ## Administrator endpoints
 

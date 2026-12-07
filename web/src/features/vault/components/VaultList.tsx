@@ -1,5 +1,5 @@
 import React, { useRef, useState } from 'react'
-import { KeyRound } from 'lucide-react'
+import { Asterisk, Binary } from 'lucide-react'
 import type { VaultItem } from '../hooks/useVault'
 
 interface VaultListProps {
@@ -47,8 +47,12 @@ export function VaultList({ items, selectedId, onSelect }: VaultListProps) {
                 <strong>{item.domain}</strong>
                 <small>{item.account}</small>
               </span>
-              <span className="item-length">{item.rules.length}</span>
-              <KeyRound size={15} aria-hidden="true" />
+              <span className="item-rules" role="img"
+                aria-label={`Длина: ${item.rules.length}${item.rules.digits ? ', цифры' : ''}${item.rules.symbols ? ', спецсимволы' : ''}`}>
+                <span className="item-length" title="Длина пароля">{item.rules.length}</span>
+                {item.rules.digits && <span className="item-rule-digits" title="Цифры"><Binary size={15} aria-hidden="true" /></span>}
+                {item.rules.symbols && <span className="item-rule-symbols" title="Спецсимволы"><Asterisk size={15} aria-hidden="true" /></span>}
+              </span>
             </button>
           </li>
         ))}

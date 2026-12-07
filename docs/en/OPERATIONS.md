@@ -29,6 +29,12 @@ The current process-local limits are five authentication requests per minute wit
 
 Do not turn these signals into logs containing request bodies or secrets.
 
+## Export and restore vault records
+
+In an unlocked vault, open **Import and export**. **Passwords** derives passwords from the saved rules and downloads TXT, CSV, or JSON. Choose **Protect with a password (AES ZIP)** and use a strong, separate passphrase to avoid writing an unencrypted file first. The ZIP requires a compatible extractor. An unencrypted export, including any extracted copy, gives anyone who opens it access to the passwords. Do not open the CSV in spreadsheet software; import it into a password manager.
+
+**Backup .passgen** exports encrypted records, not generated passwords or the vault key. **Import .passgen** requires the current master password and the original account with the same vault key. The import adds missing records; it never replaces existing ones, and reports skipped records and conflicts. Keep a separate copy of the database and deployment secrets: a `.passgen` file alone cannot recover a lost vault key, recreate an account, or restore TOTP. TXT, CSV and JSON files are not import formats for Passgen.
+
 ## Secret rotation
 
 ### TOTP encryption key

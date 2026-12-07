@@ -40,7 +40,7 @@ TOTP is required for administrators and optional for regular users. A TOTP time 
 
 ## Browser and PWA boundary
 
-The service worker has a release-specific allowlist for the public shell and its static resources. It does not cache API responses or `no-store` responses. The active browser flow keeps unlock keys in tab memory and returns to a locked state on reload. Server-side session checks protect API traffic; previously loaded data and locally generated passwords also depend on the browser enforcing its own lock.
+The service worker caches only the allowlisted public shell and static assets for its release, not API or `no-store` responses. Raw unlock keys stay in tab memory. An encrypted reload handoff requires a wrapping key derived by the server from the current session cookie and the tab nonce, after checks for session validity, CSRF, and MFA where enabled. A failed check leaves the vault locked. This is not a boundary against arbitrary same-origin code; already loaded data and locally generated passwords also depend on the browser enforcing its own lock.
 
 The browser clears the in-memory unlock at the earliest of its local inactivity deadline and the last confirmed server idle or absolute deadline. An open visible vault checks the current session about once a minute and when returning to the tab, without extending server idle time. Without a successful server response, the browser cannot know about a remote revocation or newer server activity: it may lock early but does not extend its last confirmed deadline. A suspended page cannot run cleanup until it resumes; on return and before delivering a click or key event, it checks the deadline again. Locking does not undo information already copied or captured outside the app.
 

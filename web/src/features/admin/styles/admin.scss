@@ -4,6 +4,12 @@
   width: min(100%, 32rem);
 }
 
+.admin-heading-actions {
+  display: flex;
+  flex: none;
+  gap: var(--space-2);
+}
+
 .admin-tabs {
   display: flex;
   flex-wrap: wrap;
@@ -33,7 +39,7 @@
   }
 }
 
-.admin-refresh {
+.admin-pagination {
   margin-bottom: var(--space-3);
 }
 
@@ -116,10 +122,19 @@
     overflow-wrap: anywhere;
   }
 
-  > span:last-child {
+  > span:not(:first-child) {
     display: flex;
     gap: var(--space-3);
     white-space: nowrap;
+  }
+
+  .admin-user-status {
+    white-space: nowrap;
+  }
+
+  .admin-self-note {
+    text-transform: none;
+    letter-spacing: normal;
   }
 }
 
@@ -128,7 +143,7 @@
     align-items: flex-start;
     flex-direction: column;
 
-    > span:last-child {
+    > span:not(:first-child) {
       flex-wrap: wrap;
       white-space: normal;
     }

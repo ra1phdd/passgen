@@ -74,6 +74,25 @@ describe('AdminModal accessibility', () => {
     const row = container.querySelector('.admin-row')
     expect(row?.textContent).not.toContain('Заблокировать')
     expect(row?.textContent).toContain('Свою учётную запись нельзя заблокировать или удалить')
+    expect(row?.children).toHaveLength(1)
+  })
+
+  it.each(['users', 'invitations', 'sessions'])('places the refresh icon before close on %s', (tab) => {
+    adminState.activeTab = tab
+    const user = { id: 'user-1', username: 'admin', role: 'admin', status: 'active', totp_enabled: true }
+    const container = document.createElement('div')
+    document.body.append(container)
+    containers.push(container)
+    const root = createRoot(container)
+    roots.push(root)
+    act(() => root.render(<AdminModal currentUser={user} csrfToken="csrf" onClose={vi.fn()} />))
+
+    const refresh = container.querySelector<HTMLButtonElement>('.modal-heading [aria-label="Обновить список"]')
+    expect(refresh?.textContent).toBe('')
+    expect(refresh?.nextElementSibling?.getAttribute('aria-label')).toBe('Закрыть администрирование')
+    adminState.loadUsers.mockClear()
+    act(() => refresh?.click())
+    expect(adminState.loadUsers).toHaveBeenCalledWith(true)
   })
 
   it('exposes a named modal dialog to assistive technology', () => {
