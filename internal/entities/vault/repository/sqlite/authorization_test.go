@@ -45,9 +45,9 @@ func TestVaultAuthorizationIsolation(t *testing.T) {
 	}
 
 	// Создаем vault items для каждого пользователя
-	itemA1 := Item{ID: "item-a-1", Nonce: []byte("nonce-a-1"), Ciphertext: []byte("cipher-a-1"), Version: 1}
-	itemA2 := Item{ID: "item-a-2", Nonce: []byte("nonce-a-2"), Ciphertext: []byte("cipher-a-2"), Version: 1}
-	itemB1 := Item{ID: "item-b-1", Nonce: []byte("nonce-b-1"), Ciphertext: []byte("cipher-b-1"), Version: 1}
+	itemA1 := Item{ID: "item-a-1", Nonce: []byte("nonce-a-1"), Ciphertext: []byte("cipher-a-1"), Version: 1, Revision: ""}
+	itemA2 := Item{ID: "item-a-2", Nonce: []byte("nonce-a-2"), Ciphertext: []byte("cipher-a-2"), Version: 1, Revision: ""}
+	itemB1 := Item{ID: "item-b-1", Nonce: []byte("nonce-b-1"), Ciphertext: []byte("cipher-b-1"), Version: 1, Revision: ""}
 
 	if err := repo.Put(ctx, userA.ID, itemA1); err != nil {
 		t.Fatalf("Put(userA, itemA1) error = %v", err)
@@ -162,6 +162,7 @@ func TestSessionAuthorizationIsolation(t *testing.T) {
 		CreatedAt:  now,
 		LastSeenAt: now,
 		ExpiresAt:  now.Add(1 * time.Hour),
+		MFAVerified: false,
 	}
 	sessionB := Session{
 		ID:         "session-b",
@@ -171,6 +172,7 @@ func TestSessionAuthorizationIsolation(t *testing.T) {
 		CreatedAt:  now,
 		LastSeenAt: now,
 		ExpiresAt:  now.Add(1 * time.Hour),
+		MFAVerified: false,
 	}
 
 	if err := repo.CreateSession(ctx, sessionA); err != nil {

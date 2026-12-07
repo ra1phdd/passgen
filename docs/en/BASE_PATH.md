@@ -42,10 +42,11 @@ Or create `web/.env`:
 VITE_BASE_PATH=/passgen
 ```
 
-Vite automatically configures:
-- Correct paths for static resources
-- Correct `base` for routing
-- API requests to correct endpoints
+Run the build from `web/`. An exported `VITE_BASE_PATH` takes precedence over the value in `web/.env`.
+The build uses this prefix for the JavaScript and CSS, PWA manifest and service worker, and the base path used by the API client.
+Set `PASSGEN_BASE_PATH` to the same value so the server handles requests at those paths; changing the backend setting alone does not move built assets.
+
+Deploy `dist` as a single release, including the two files in `assets/opaque-<hash>/`. The HTML selects both files from that same directory. To roll back, restore the complete previous `dist`, not just `index.html` or an individual WASM file. Keep the previous release's versioned assets available during a rolling cutover if old pages must still be able to load them.
 
 ## Example: Deploy to /passgen
 

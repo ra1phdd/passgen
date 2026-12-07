@@ -9,6 +9,8 @@ interface OtpInputProps {
   autoFocus?: boolean
   id?: string
   name?: string
+  invalid?: boolean
+  describedBy?: string
 }
 
 export function OtpInput({
@@ -20,8 +22,11 @@ export function OtpInput({
   autoFocus = false,
   id,
   name = 'totp',
+  invalid,
+  describedBy,
 }: OtpInputProps) {
   const inputRef = useRef<HTMLInputElement>(null)
+  const [pasteError, setPasteError] = React.useState(false)
 
   useEffect(() => {
     if (autoFocus && inputRef.current) {
@@ -30,6 +35,7 @@ export function OtpInput({
   }, [autoFocus])
 
   const handleChange = (newValue: string) => {
+    setPasteError(false)
     const newCode = newValue.replace(/\D/g, '').slice(0, length)
     onChange(newCode)
     if (newCode.length === length && onComplete) {
@@ -38,13 +44,18 @@ export function OtpInput({
   }
 
   const handlePaste = (event: React.ClipboardEvent<HTMLInputElement>) => {
-    const pastedCode = event.clipboardData.getData('text')
-    const digits = pastedCode.replace(/\D/g, '').slice(0, length)
-    if (digits.length !== length) return
     event.preventDefault()
+    const text = event.clipboardData.getData('text').trim()
+    const digits = text.replace(/[\s-]/g, '')
+    if (digits.length !== length || !/^[0-9]+(?:[\s-]+[0-9]+)*$/.test(text)) {
+      setPasteError(true)
+      return
+    }
     handleChange(digits)
   }
 
+  const pasteErrorId = React.useId()
+  const description = [describedBy, pasteError ? pasteErrorId : ''].filter(Boolean).join(' ')
   return (
     <div className="otp-input-container">
       <input
@@ -62,7 +73,10 @@ export function OtpInput({
         disabled={disabled}
         className="otp-input"
         aria-label={id ? undefined : 'Код одноразовой аутентификации'}
+        aria-invalid={invalid || pasteError || undefined}
+        aria-describedby={description || undefined}
       />
+      {pasteError && <p id={pasteErrorId} className="error" role="alert">Вставьте код из приложения: ровно {length} цифр.</p>}
     </div>
   )
 }

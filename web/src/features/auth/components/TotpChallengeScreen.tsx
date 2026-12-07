@@ -107,6 +107,8 @@ export function TotpChallengeScreen({
                 onChange={handleChange}
                 onComplete={handleComplete}
                 disabled={loading || !ready}
+                invalid={Boolean(validationError || error)}
+                describedBy={validationError || error ? 'challenge-error' : undefined}
                 autoFocus
               />
             </>

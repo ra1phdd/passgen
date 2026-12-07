@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"html"
+	"net"
 	"net/http"
 	"net/http/httputil"
 	"net/url"
@@ -15,6 +16,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -52,11 +54,6 @@ func run() error {
 	}
 	log := logger.New(logOptions...)
 
-	store, err := vaultsqlite.Open(cfg.DatabasePath)
-	if err != nil {
-		return err
-	}
-	defer store.Close()
 	if !cfg.AllowEphemeralSecrets && (cfg.OpaqueServerMaterial.String() == "" || cfg.TOTPEncryptionKey.String() == "") {
 		return errors.New("PASSGEN_OPAQUE_SERVER_MATERIAL and PASSGEN_TOTP_ENCRYPTION_KEY are required; set PASSGEN_ALLOW_EPHEMERAL_SECRETS=true only for disposable development")
 	}
@@ -78,6 +75,11 @@ func run() error {
 	if err != nil {
 		return err
 	}
+	store, err := vaultsqlite.Open(cfg.DatabasePath)
+	if err != nil {
+		return err
+	}
+	defer store.Close()
 	auditService := audit.New(store)
 	auth := authservice.New(store, opaqueServer, authservice.Config{
 		SessionIdle:     cfg.SessionIdle,
@@ -91,14 +93,16 @@ func run() error {
 
 	// Keep discovery/session checks separate from credential attempts. A page reload
 	// may call setup/status repeatedly, while login and TOTP endpoints must remain strict.
-	authLimiter := ratelimit.New(rate.Limit(10.0/60.0), 10)
-	loginLimiter := ratelimit.New(rate.Limit(cfg.AuthRateLimit), 5)
-	registrationLimiter := ratelimit.New(rate.Limit(3.0/60.0), 3)
-	totpVerifyLimiter := ratelimit.New(rate.Limit(5.0/60.0), 5)
-	totpSetupLimiter := ratelimit.New(rate.Limit(10.0/60.0), 5)
-	sessionLimiter := ratelimit.New(rate.Limit(30.0/60.0), 10)
-	adminLimiter := ratelimit.New(rate.Limit(cfg.AdminRateLimit), 10)
-	setupLimiter := ratelimit.New(rate.Limit(2), 20)
+	stopCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+	authLimiter := ratelimit.New(stopCtx, rate.Limit(10.0/60.0), 10)
+	loginLimiter := ratelimit.New(stopCtx, rate.Limit(cfg.AuthRateLimit), 5)
+	registrationLimiter := ratelimit.New(stopCtx, rate.Limit(3.0/60.0), 3)
+	totpVerifyLimiter := ratelimit.New(stopCtx, rate.Limit(5.0/60.0), 5)
+	totpSetupLimiter := ratelimit.New(stopCtx, rate.Limit(10.0/60.0), 5)
+	sessionLimiter := ratelimit.New(stopCtx, rate.Limit(30.0/60.0), 10)
+	adminLimiter := ratelimit.New(stopCtx, rate.Limit(cfg.AdminRateLimit), 10)
+	setupLimiter := ratelimit.New(stopCtx, rate.Limit(2), 20)
 	getIP := func(r *http.Request) string {
 		return middleware.GetClientIP(r, cfg.TrustedProxyHeaders, cfg.TrustedProxyCIDRs)
 	}
@@ -108,68 +112,132 @@ func run() error {
 
 	// Create backend API mux with base path support
 	api := http.NewServeMux()
-
-	// Strip base path from requests before passing to handlers
-	stripBasePath := func(h http.Handler) http.Handler {
-		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			if cfg.BasePath != "" && strings.HasPrefix(r.URL.Path, cfg.BasePath) {
-				r.URL.Path = strings.TrimPrefix(r.URL.Path, cfg.BasePath)
-			}
-			h.ServeHTTP(w, r)
-		})
-	}
-
-	api.Handle(cfg.BasePath+"/api/vault/", stripBasePath(authHandler.Middleware(vaultHandler)))
+	var draining atomic.Bool
+	api.Handle("GET /api/ready", authHandler.Middleware(readinessHandler(store.CheckReadiness, draining.Load)))
+	api.Handle("/api/vault/", authHandler.Middleware(vaultHandler))
 	authHandlerWithLimit := func(limiter *ratelimit.Limiter) http.Handler {
-		return stripBasePath(limiter.Middleware(getIP)(authHandler.Middleware(authHandler)))
+		return limiter.Middleware(getIP)(authHandler.Middleware(authHandler))
 	}
-	api.Handle(cfg.BasePath+"/api/auth/register/start", authHandlerWithLimit(registrationLimiter))
-	api.Handle(cfg.BasePath+"/api/auth/register/finish", authHandlerWithLimit(registrationLimiter))
-	api.Handle(cfg.BasePath+"/api/auth/login/start", authHandlerWithLimit(loginLimiter))
-	api.Handle(cfg.BasePath+"/api/auth/login/finish", authHandlerWithLimit(loginLimiter))
-	api.Handle(cfg.BasePath+"/api/auth/totp/verify", authHandlerWithLimit(totpVerifyLimiter))
-	api.Handle(cfg.BasePath+"/api/auth/totp/setup", authHandlerWithLimit(totpSetupLimiter))
-	api.Handle(cfg.BasePath+"/api/auth/totp/confirm", authHandlerWithLimit(totpSetupLimiter))
-	api.Handle(cfg.BasePath+"/api/auth/logout", authHandlerWithLimit(sessionLimiter))
-	api.Handle(cfg.BasePath+"/api/auth/", authHandlerWithLimit(authLimiter))
-	api.Handle(cfg.BasePath+"/api/admin/", stripBasePath(adminLimiter.Middleware(getIP)(authHandler.Middleware(authHandler))))
-	api.Handle(cfg.BasePath+"/api/setup/", stripBasePath(setupLimiter.Middleware(getIP)(authHandler.Middleware(authHandler))))
-	api.Handle(cfg.BasePath+"/api/", stripBasePath(authHandler.Middleware(authHandler)))
+	api.Handle("/api/auth/register/start", authHandlerWithLimit(registrationLimiter))
+	api.Handle("/api/auth/register/finish", authHandlerWithLimit(registrationLimiter))
+	api.Handle("/api/auth/login/start", authHandlerWithLimit(loginLimiter))
+	api.Handle("/api/auth/login/finish", authHandlerWithLimit(loginLimiter))
+	api.Handle("/api/auth/totp/verify", authHandlerWithLimit(totpVerifyLimiter))
+	api.Handle("/api/auth/totp/setup", authHandlerWithLimit(totpSetupLimiter))
+	api.Handle("/api/auth/totp/confirm", authHandlerWithLimit(totpSetupLimiter))
+	api.Handle("/api/auth/logout", authHandlerWithLimit(sessionLimiter))
+	api.Handle("/api/auth/", authHandlerWithLimit(authLimiter))
+	api.Handle("/api/admin/", authHandlerWithLimit(adminLimiter))
+	api.Handle("/api/setup/", authHandlerWithLimit(setupLimiter))
+	api.Handle("/api/", authHandler.Middleware(authHandler))
 
 	frontend, err := newFrontendHandler(cfg.FrontendBuildDir, cfg.BackendProxyURL, cfg.BasePath, cfg.FrontendTLSEnabled)
 	if err != nil {
 		return err
 	}
 
-	backendServer := &http.Server{Addr: cfg.BackendAddr, Handler: api, DisableGeneralOptionsHandler: false, TLSConfig: nil, ReadTimeout: 15 * time.Second, ReadHeaderTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 0, MaxHeaderValueCount: 0, TLSNextProto: nil, ConnState: nil, ErrorLog: nil, BaseContext: nil, ConnContext: nil, HTTP2: nil, Protocols: nil, DisableClientPriority: false}
+	backendServer := &http.Server{Addr: cfg.BackendAddr, Handler: mountAPI(cfg.BasePath, api), DisableGeneralOptionsHandler: false, TLSConfig: nil, ReadTimeout: 15 * time.Second, ReadHeaderTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 0, MaxHeaderValueCount: 0, TLSNextProto: nil, ConnState: nil, ErrorLog: nil, BaseContext: nil, ConnContext: nil, HTTP2: nil, Protocols: nil, DisableClientPriority: false}
 	frontendServer := &http.Server{Addr: cfg.FrontendAddr, Handler: frontend, DisableGeneralOptionsHandler: false, TLSConfig: nil, ReadTimeout: 15 * time.Second, ReadHeaderTimeout: 10 * time.Second, WriteTimeout: 30 * time.Second, IdleTimeout: 60 * time.Second, MaxHeaderBytes: 0, MaxHeaderValueCount: 0, TLSNextProto: nil, ConnState: nil, ErrorLog: nil, BaseContext: nil, ConnContext: nil, HTTP2: nil, Protocols: nil, DisableClientPriority: false}
+	backendListener, frontendListener, err := bindListeners(stopCtx, backendServer.Addr, frontendServer.Addr)
+	if err != nil {
+		return err
+	}
 	errorsCh := make(chan error, 2)
-	go serveHTTP(backendServer, cfg.BackendTLSEnabled, cfg.BackendCertFile, cfg.BackendKeyFile, errorsCh)
-	go serveHTTP(frontendServer, cfg.FrontendTLSEnabled, cfg.FrontendCertFile, cfg.FrontendKeyFile, errorsCh)
-	log.Info("servers started", logger.String("backend_addr", cfg.BackendAddr), logger.String("frontend_addr", cfg.FrontendAddr))
+	go serveHTTP(backendServer, backendListener, listenerTLS{enabled: cfg.BackendTLSEnabled, certFile: cfg.BackendCertFile, keyFile: cfg.BackendKeyFile}, errorsCh)
+	go serveHTTP(frontendServer, frontendListener, listenerTLS{enabled: cfg.FrontendTLSEnabled, certFile: cfg.FrontendCertFile, keyFile: cfg.FrontendKeyFile}, errorsCh)
+	log.Info("listeners bound", logger.String("backend_addr", backendListener.Addr().String()), logger.String("frontend_addr", frontendListener.Addr().String()))
 
-	stopCtx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
-	defer stop()
+	var serveErr error
 	select {
-	case err := <-errorsCh:
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
+	case serveErr = <-errorsCh:
 	case <-stopCtx.Done():
 	}
+	draining.Store(true)
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
-	_ = backendServer.Shutdown(shutdownCtx)
-	_ = frontendServer.Shutdown(shutdownCtx)
-	return nil
+	return drainServers(shutdownCtx, frontendServer, backendServer, serveErr)
 }
 
-func serveHTTP(server *http.Server, tlsEnabled bool, certFile, keyFile string, errorsCh chan<- error) {
+type drainableServer interface {
+	Shutdown(ctx context.Context) error
+	Close() error
+}
+
+// mountAPI removes the mount point before any API routing or rate-limit selection.
+func mountAPI(basePath string, api http.Handler) http.Handler {
+	if basePath == "" {
+		return api
+	}
+	mounted := http.StripPrefix(basePath, api)
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if !strings.HasPrefix(r.URL.Path, basePath+"/") {
+			http.NotFound(w, r)
+			return
+		}
+		mounted.ServeHTTP(w, r)
+	})
+}
+
+func readinessHandler(probe func(context.Context) error, draining func() bool) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Cache-Control", "no-store")
+		ctx, cancel := context.WithTimeout(r.Context(), time.Second)
+		defer cancel()
+		if draining() || probe(ctx) != nil || draining() {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+	}
+}
+
+func drainServers(ctx context.Context, frontend, backend drainableServer, serveErr error) error {
+	if errors.Is(serveErr, http.ErrServerClosed) {
+		serveErr = nil
+	}
+	for _, entry := range []struct {
+		name   string
+		server drainableServer
+	}{
+		{name: "frontend", server: frontend},
+		{name: "backend", server: backend},
+	} {
+		if err := entry.server.Shutdown(ctx); err != nil {
+			serveErr = errors.Join(serveErr, fmt.Errorf("drain %s: %w", entry.name, err))
+			if err := entry.server.Close(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+				serveErr = errors.Join(serveErr, fmt.Errorf("close %s: %w", entry.name, err))
+			}
+		}
+	}
+	return serveErr
+}
+
+func bindListeners(ctx context.Context, backend, frontend string) (net.Listener, net.Listener, error) {
+	var config net.ListenConfig
+	backendListener, err := config.Listen(ctx, "tcp", backend)
+	if err != nil {
+		return nil, nil, fmt.Errorf("bind backend listener: %w", err)
+	}
+	frontendListener, err := config.Listen(ctx, "tcp", frontend)
+	if err != nil {
+		return nil, nil, errors.Join(fmt.Errorf("bind frontend listener: %w", err), backendListener.Close())
+	}
+	return backendListener, frontendListener, nil
+}
+
+type listenerTLS struct {
+	enabled  bool
+	certFile string
+	keyFile  string
+}
+
+func serveHTTP(server *http.Server, listener net.Listener, tls listenerTLS, errorsCh chan<- error) {
+	defer func() { _ = listener.Close() }()
 	var err error
-	if tlsEnabled {
-		err = server.ListenAndServeTLS(certFile, keyFile)
+	if tls.enabled {
+		err = server.ServeTLS(listener, tls.certFile, tls.keyFile)
 	} else {
-		err = server.ListenAndServe()
+		err = server.Serve(listener)
 	}
 	errorsCh <- err
 }

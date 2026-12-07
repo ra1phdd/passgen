@@ -3,6 +3,7 @@ package sqlite
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"embed"
 	"errors"
 	"fmt"
@@ -13,7 +14,7 @@ import (
 	"github.com/google/uuid"
 	"github.com/pressly/goose/v3"
 	sqlite3 "modernc.org/sqlite"
-	sqlitelib "modernc.org/sqlite/lib"
+
 )
 
 //go:embed migrations/*.sql
@@ -30,6 +31,7 @@ type Item struct {
 	Nonce      []byte
 	Ciphertext []byte
 	Version    int
+	Revision   string
 }
 
 // User contains the server-side authentication metadata for one account.
@@ -54,6 +56,7 @@ type Session struct {
 	CreatedAt  time.Time
 	LastSeenAt time.Time
 	ExpiresAt  time.Time
+	MFAVerified bool
 }
 
 // Invitation contains a hashed one-time registration token.
@@ -79,10 +82,11 @@ type Repository struct {
 
 // Open opens a SQLite database and applies the vault schema.
 func Open(path string) (*Repository, error) {
-	db, err := sql.Open("sqlite", path)
+	connector, err := sqlite3.NewConnector(path)
 	if err != nil {
 		return nil, fmt.Errorf("open sqlite: %w", err)
 	}
+	db := sql.OpenDB(vaultConnector{Connector: connector})
 	db.SetMaxOpenConns(1)
 	repo := &Repository{db: db}
 	if err := repo.migrate(context.Background()); err != nil {
@@ -92,17 +96,31 @@ func Open(path string) (*Repository, error) {
 	return repo, nil
 }
 
+// vaultConnector sets connection-local invariants after SQLite applies the DSN options.
+type vaultConnector struct{ driver.Connector }
+
+func (c vaultConnector) Connect(ctx context.Context) (driver.Conn, error) {
+	conn, err := c.Connector.Connect(ctx)
+	if err != nil {
+		return nil, fmt.Errorf("connect sqlite: %w", err)
+	}
+	exec, ok := conn.(driver.ExecerContext)
+	if !ok {
+		return nil, errors.Join(errors.New("sqlite connection does not support context execution"), conn.Close())
+	}
+	if _, err := exec.ExecContext(ctx, `PRAGMA busy_timeout = 5000; PRAGMA foreign_keys = ON;`, nil); err != nil {
+		return nil, errors.Join(fmt.Errorf("configure sqlite connection: %w", err), conn.Close())
+	}
+	return conn, nil
+}
+
 func (r *Repository) migrate(ctx context.Context) error {
 	gooseMigrationMu.Lock()
 	defer gooseMigrationMu.Unlock()
 
-	// Set SQLite pragmas
-	if _, err := r.db.ExecContext(ctx, `
-		PRAGMA foreign_keys = ON;
-		PRAGMA journal_mode = WAL;
-		PRAGMA busy_timeout = 5000;
-	`); err != nil {
-		return fmt.Errorf("set pragmas: %w", err)
+	// WAL is persisted in the database; it cannot be enabled on an in-memory database.
+	if _, err := r.db.ExecContext(ctx, `PRAGMA journal_mode = WAL`); err != nil {
+		return fmt.Errorf("enable WAL: %w", err)
 	}
 
 	// Run goose migrations
@@ -121,11 +139,18 @@ func (r *Repository) Close() error {
 	return r.db.Close()
 }
 
+// CheckReadiness verifies that the application schema is available for reads.
+func (r *Repository) CheckReadiness(ctx context.Context) error {
+	var usersExist, itemsExist bool
+	if err := r.db.QueryRowContext(ctx, `SELECT EXISTS (SELECT id FROM users), EXISTS (SELECT id FROM vault_items)`).Scan(&usersExist, &itemsExist); err != nil {
+		return fmt.Errorf("check sqlite schema: %w", err)
+	}
+	return nil
+}
+
 // CreateUser persists a new account and its opaque authentication record.
 func (r *Repository) CreateUser(ctx context.Context, user User) error {
-	_, err := r.db.ExecContext(ctx, `
-INSERT INTO users (id, username, role, status, opaque_record, credential_id, vault_envelope, totp_secret, totp_enabled, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, datetime('now'), datetime('now'))`,
+	_, err := r.db.ExecContext(ctx, insertUserSQL,
 		user.ID, user.Username, user.Role, user.Status, user.OpaqueRecord, user.CredentialID,
 		user.VaultEnvelope, user.TOTPSecret, user.TOTPEnabled)
 	if err != nil {
@@ -208,10 +233,38 @@ func (r *Repository) ListUsers(ctx context.Context) ([]User, error) {
 	return users, nil
 }
 
-// SetUserStatus changes an account status.
+// ErrUserStatusUnchanged indicates that the user already has the requested status.
+var ErrUserStatusUnchanged = errors.New("user status unchanged")
+
+// SetUserStatus changes an account status. It returns sql.ErrNoRows for an absent
+// account and ErrUserStatusUnchanged when there was no change.
 func (r *Repository) SetUserStatus(ctx context.Context, userID, status string) error {
-	if _, err := r.db.ExecContext(ctx, `UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ?`, status, userID); err != nil {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin user status update: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	// Start with a write so a concurrent delete cannot change the meaning of zero affected rows.
+	result, err := tx.ExecContext(ctx, `UPDATE users SET status = ?, updated_at = datetime('now') WHERE id = ? AND status <> ?`, status, userID, status)
+	if err != nil {
 		return fmt.Errorf("set user status: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check user status update: %w", err)
+	}
+	if count == 0 {
+		var exists bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM users WHERE id = ?)`, userID).Scan(&exists); err != nil {
+			return fmt.Errorf("check user existence: %w", err)
+		}
+		if !exists {
+			return sql.ErrNoRows
+		}
+		return ErrUserStatusUnchanged
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit user status update: %w", err)
 	}
 	return nil
 }
@@ -331,7 +384,14 @@ func (r *Repository) CreateInvitation(ctx context.Context, invitation Invitation
 
 // ConsumeInvitation validates and atomically consumes a token.
 func (r *Repository) ConsumeInvitation(ctx context.Context, tokenHash []byte, now time.Time) error {
-	result, err := r.db.ExecContext(ctx, `UPDATE invitations SET used_at = ? WHERE token_hash = ? AND used_at IS NULL AND expires_at > ?`, now.UTC().Format(time.RFC3339Nano), tokenHash, now.UTC().Format(time.RFC3339Nano))
+	return consumeInvitation(ctx, r.db, InvitationClaim{TokenHash: tokenHash, Now: now})
+}
+
+func consumeInvitation(ctx context.Context, db authExecer, redemption InvitationClaim) error {
+	// Drop the UTC suffix so a shorter fractional prefix sorts first.
+	timestamp := redemption.Now.UTC().Format(time.RFC3339Nano)
+	result, err := db.ExecContext(ctx, `UPDATE invitations SET used_at = ? WHERE `+availableInvitation,
+		timestamp, redemption.TokenHash, strings.TrimSuffix(timestamp, "Z"))
 	if err != nil {
 		return fmt.Errorf("consume invitation: %w", err)
 	}
@@ -340,12 +400,12 @@ func (r *Repository) ConsumeInvitation(ctx context.Context, tokenHash []byte, no
 		return fmt.Errorf("check invitation consumption: %w", err)
 	}
 	if count != 1 {
-		return errors.New("invitation is invalid or expired")
+		return ErrInvitationInvalid
 	}
 	return nil
 }
 
-// RevokeInvitation deletes an invitation by ID.
+// RevokeInvitation deletes an unused invitation, or returns sql.ErrNoRows when none matched.
 func (r *Repository) RevokeInvitation(ctx context.Context, invitationID string) error {
 	result, err := r.db.ExecContext(ctx, `DELETE FROM invitations WHERE id = ? AND used_at IS NULL`, invitationID)
 	if err != nil {
@@ -356,7 +416,7 @@ func (r *Repository) RevokeInvitation(ctx context.Context, invitationID string) 
 		return fmt.Errorf("check invitation revocation: %w", err)
 	}
 	if count != 1 {
-		return errors.New("invitation not found or already used")
+		return sql.ErrNoRows
 	}
 	return nil
 }
@@ -391,7 +451,7 @@ func (r *Repository) ListInvitations(ctx context.Context) ([]ListedInvitation, e
 	return invitations, rows.Err()
 }
 
-// ListSessions returns all active sessions.
+// ListSessions returns all unrevoked sessions, including expired sessions.
 func (r *Repository) ListSessions(ctx context.Context) ([]Session, error) {
 	rows, err := r.db.QueryContext(ctx, `SELECT id, user_id, created_at, last_seen_at, expires_at FROM sessions WHERE revoked_at IS NULL ORDER BY created_at DESC`)
 	if err != nil {
@@ -421,7 +481,7 @@ func (r *Repository) ListSessions(ctx context.Context) ([]Session, error) {
 
 // CreateSession stores only hashes of the browser tokens.
 func (r *Repository) CreateSession(ctx context.Context, session Session) error {
-	_, err := r.db.ExecContext(ctx, `INSERT INTO sessions(id, token_hash, user_id, csrf_hash, created_at, last_seen_at, expires_at) VALUES (?, ?, ?, ?, ?, ?, ?)`, session.ID, session.TokenHash, session.UserID, session.CSRFHash, session.CreatedAt.UTC().Format(time.RFC3339Nano), session.LastSeenAt.UTC().Format(time.RFC3339Nano), session.ExpiresAt.UTC().Format(time.RFC3339Nano))
+	_, err := r.db.ExecContext(ctx, `INSERT INTO sessions(id, token_hash, user_id, csrf_hash, created_at, last_seen_at, expires_at, mfa_verified) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`, session.ID, session.TokenHash, session.UserID, session.CSRFHash, session.CreatedAt.UTC().Format(time.RFC3339Nano), session.LastSeenAt.UTC().Format(time.RFC3339Nano), session.ExpiresAt.UTC().Format(time.RFC3339Nano), session.MFAVerified)
 	if err != nil {
 		return fmt.Errorf("create session: %w", err)
 	}
@@ -432,7 +492,7 @@ func (r *Repository) CreateSession(ctx context.Context, session Session) error {
 func (r *Repository) FindSession(ctx context.Context, tokenHash []byte) (Session, error) {
 	var session Session
 	var created, lastSeen, expires string
-	if err := r.db.QueryRowContext(ctx, `SELECT id, token_hash, user_id, csrf_hash, created_at, last_seen_at, expires_at FROM sessions WHERE token_hash = ? AND revoked_at IS NULL`, tokenHash).Scan(&session.ID, &session.TokenHash, &session.UserID, &session.CSRFHash, &created, &lastSeen, &expires); err != nil {
+	if err := r.db.QueryRowContext(ctx, `SELECT id, token_hash, user_id, csrf_hash, created_at, last_seen_at, expires_at, mfa_verified FROM sessions WHERE token_hash = ? AND revoked_at IS NULL`, tokenHash).Scan(&session.ID, &session.TokenHash, &session.UserID, &session.CSRFHash, &created, &lastSeen, &expires, &session.MFAVerified); err != nil {
 		return Session{}, fmt.Errorf("find session: %w", err)
 	}
 	var err error
@@ -448,10 +508,21 @@ func (r *Repository) FindSession(ctx context.Context, tokenHash []byte) (Session
 	return session, nil
 }
 
-// TouchSession updates activity after a successful request.
+// TouchSession updates activity monotonically, or reports sql.ErrNoRows for an inactive session.
 func (r *Repository) TouchSession(ctx context.Context, sessionID string, lastSeenAt time.Time) error {
-	if _, err := r.db.ExecContext(ctx, `UPDATE sessions SET last_seen_at = ? WHERE id = ? AND revoked_at IS NULL`, lastSeenAt.UTC().Format(time.RFC3339Nano), sessionID); err != nil {
+	timestamp := lastSeenAt.UTC().Format(time.RFC3339Nano)
+	result, err := r.db.ExecContext(ctx, `
+UPDATE sessions SET last_seen_at = CASE WHEN rtrim(last_seen_at, 'Z') < ? THEN ? ELSE last_seen_at END
+WHERE id = ? AND revoked_at IS NULL`, strings.TrimSuffix(timestamp, "Z"), timestamp, sessionID)
+	if err != nil {
 		return fmt.Errorf("touch session: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check session activity update: %w", err)
+	}
+	if count == 0 {
+		return sql.ErrNoRows
 	}
 	return nil
 }
@@ -478,14 +549,12 @@ func (r *Repository) Put(ctx context.Context, userID string, item Item) error {
 		item.Version = 1
 	}
 	_, err := r.db.ExecContext(ctx, `
-INSERT INTO vault_items (id, user_id, nonce, ciphertext, format_version, created_at, updated_at)
-VALUES (?, ?, ?, ?, ?, datetime('now'), datetime('now'))
-ON CONFLICT(id) DO UPDATE SET nonce=excluded.nonce, ciphertext=excluded.ciphertext,
-format_version=excluded.format_version, updated_at=datetime('now')
-WHERE vault_items.user_id = excluded.user_id`, item.ID, userID, item.Nonce, item.Ciphertext, item.Version)
+INSERT INTO vault_items (id, user_id, nonce, ciphertext, format_version, created_at, updated_at, revision)
+VALUES (?, ?, ?, ?, ?, CURRENT_TIMESTAMP, datetime('now'), lower(hex(randomblob(16))))
+ON CONFLICT(user_id, id) DO UPDATE SET nonce=excluded.nonce, ciphertext=excluded.ciphertext,
+format_version=excluded.format_version, updated_at=datetime('now'), revision=excluded.revision`, item.ID, userID, item.Nonce, item.Ciphertext, item.Version)
 	if err != nil {
-		var sqliteErr *sqlite3.Error
-		if errors.As(err, &sqliteErr) && sqliteErr.Code() == sqlitelib.SQLITE_CONSTRAINT_TRIGGER && strings.Contains(sqliteErr.Error(), ": vault_item_quota (") {
+		if isVaultQuota(err) {
 			return ErrVaultFull
 		}
 		return fmt.Errorf("put vault item: %w", err)
@@ -495,7 +564,7 @@ WHERE vault_items.user_id = excluded.user_id`, item.ID, userID, item.Nonce, item
 
 // List returns only records owned by userID.
 func (r *Repository) List(ctx context.Context, userID string) ([]Item, error) {
-	rows, err := r.db.QueryContext(ctx, `SELECT id, nonce, ciphertext, format_version FROM vault_items WHERE user_id = ? ORDER BY id`, userID)
+	rows, err := r.db.QueryContext(ctx, `SELECT id, nonce, ciphertext, format_version, revision FROM vault_items WHERE user_id = ? ORDER BY id`, userID)
 	if err != nil {
 		return nil, fmt.Errorf("list vault items: %w", err)
 	}
@@ -503,7 +572,7 @@ func (r *Repository) List(ctx context.Context, userID string) ([]Item, error) {
 	items := make([]Item, 0)
 	for rows.Next() {
 		var item Item
-		if err := rows.Scan(&item.ID, &item.Nonce, &item.Ciphertext, &item.Version); err != nil {
+		if err := rows.Scan(&item.ID, &item.Nonce, &item.Ciphertext, &item.Version, &item.Revision); err != nil {
 			return nil, fmt.Errorf("scan vault item: %w", err)
 		}
 		items = append(items, item)
@@ -528,6 +597,76 @@ func (r *Repository) CreateAuditEvent(ctx context.Context, actorUserID, action, 
 		actorUserID, action, result, time.Now().UTC().Format(time.RFC3339Nano))
 	if err != nil {
 		return fmt.Errorf("create audit event: %w", err)
+	}
+	return nil
+}
+
+// TargetAuditEvent contains only audit metadata, never credentials or object contents.
+type TargetAuditEvent struct {
+	ActorUserID string
+	Action      string
+	Result      string
+	TargetType  string
+	TargetID    string
+	RequestID   string
+}
+
+// CreateTargetAuditEvent records an administrative action, preserving the legacy actor/action/result columns.
+func (r *Repository) CreateTargetAuditEvent(ctx context.Context, event TargetAuditEvent) error {
+	return createTargetAuditEvent(ctx, r.db, event)
+}
+
+func createTargetAuditEvent(ctx context.Context, db authExecer, event TargetAuditEvent) error {
+	_, err := db.ExecContext(ctx, `INSERT INTO audit_events(user_id, event, details, timestamp, target_type, target_id, request_id)
+VALUES (?, ?, ?, ?, ?, NULLIF(?, ''), ?)`, event.ActorUserID, event.Action, event.Result, time.Now().UTC().Format(time.RFC3339Nano),
+		event.TargetType, event.TargetID, event.RequestID)
+	if err != nil {
+		return fmt.Errorf("create target audit event: %w", err)
+	}
+	return nil
+}
+
+// DeleteUserWithAudit atomically records the result of an administrative deletion.
+func (r *Repository) DeleteUserWithAudit(ctx context.Context, userID string, event TargetAuditEvent) error {
+	return r.mutateWithAudit(ctx, auditedMutation{query: `DELETE FROM users WHERE id = ?`, id: userID, event: event})
+}
+
+// RevokeSessionWithAudit atomically records the result of an administrative revocation.
+func (r *Repository) RevokeSessionWithAudit(ctx context.Context, sessionID string, event TargetAuditEvent) error {
+	return r.mutateWithAudit(ctx, auditedMutation{query: `UPDATE sessions SET revoked_at = datetime('now') WHERE id = ? AND revoked_at IS NULL`, id: sessionID, event: event})
+}
+
+type auditedMutation struct {
+	query string
+	id    string
+	event TargetAuditEvent
+}
+
+func (r *Repository) mutateWithAudit(ctx context.Context, mutation auditedMutation) error {
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin audited mutation: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	result, err := tx.ExecContext(ctx, mutation.query, mutation.id)
+	if err != nil {
+		return fmt.Errorf("execute audited mutation: %w", err)
+	}
+	count, err := result.RowsAffected()
+	if err != nil {
+		return fmt.Errorf("check audited mutation: %w", err)
+	}
+	event := mutation.event
+	if count == 0 {
+		event.Result = "no_op"
+	} else {
+		event.Result = "success"
+	}
+	if err := createTargetAuditEvent(ctx, tx, event); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit audited mutation: %w", err)
 	}
 	return nil
 }

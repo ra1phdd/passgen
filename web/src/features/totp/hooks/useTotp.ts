@@ -1,14 +1,9 @@
 import { useCallback, useLayoutEffect, useRef, useState } from 'react'
-import { totpAPI } from '../../../core/api'
+import { totpAPI, type TotpConfirmation, type TotpSetupResponse } from '../../../core/api'
 import { humanizeError } from '../../../utils/errors'
 
-export function useTotp(csrfToken: string, onSuccess?: () => void, isSessionCurrent?: () => boolean) {
-  const [totpSetup, setTotpSetup] = useState<{
-    qr_data: string
-    uri: string
-    secret: string
-    backup_codes: string[]
-  } | null>(null)
+export function useTotp(csrfToken: string, onSuccess?: (response: TotpConfirmation) => void, isSessionCurrent?: () => boolean) {
+  const [totpSetup, setTotpSetup] = useState<TotpSetupResponse | null>(null)
   const [totpCode, setTotpCode] = useState('')
   const [confirmed, setConfirmed] = useState(false)
   const [error, setError] = useState('')
@@ -26,6 +21,7 @@ export function useTotp(csrfToken: string, onSuccess?: () => void, isSessionCurr
       setLoading(true)
       const response = await totpAPI.setup(csrfToken)
       if (mutationInFlight.current !== request || isSessionCurrent?.() === false) return
+      if (!response.enrollment_id) throw new Error('Сервер не вернул идентификатор настройки 2FA.')
       setTotpSetup(response)
       setError('')
       return null
@@ -50,14 +46,15 @@ export function useTotp(csrfToken: string, onSuccess?: () => void, isSessionCurr
     setError('')
     try {
       setLoading(true)
-      await totpAPI.confirm(totpCode, csrfToken)
+      const response = await totpAPI.confirm(totpSetup.enrollment_id, totpCode, csrfToken)
       if (mutationInFlight.current !== request || isSessionCurrent?.() === false) return
-      setTotpSetup({ qr_data: '', uri: '', secret: '', backup_codes: totpSetup.backup_codes })
+      if (response?.enabled !== true || response.mfa_verified !== true || !response.csrf_token) {
+        throw new Error('Сервер не подтвердил новую сессию 2FA. Войдите снова.')
+      }
+      setTotpSetup({ ...totpSetup, qr_data: '', uri: '', secret: '' })
       setConfirmed(true)
       setTotpCode('')
-      if (onSuccess) {
-        onSuccess()
-      }
+      onSuccess?.(response)
       return true
     } catch (e) {
       if (mutationInFlight.current !== request || isSessionCurrent?.() === false) return

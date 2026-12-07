@@ -37,7 +37,7 @@ function Harness({ selected, rules = selected.rules }: { selected: VaultItem; ru
 }
 
 const selected: VaultItem = {
-  id: 'item-1', nonce: '', ciphertext: '', version: 1,
+  id: 'item-1', nonce: '', ciphertext: '', version: 1, revision: 'fixture',
   domain: 'example.com', account: 'user',
   rules: { length: 16, digits: true, symbols: true },
 }

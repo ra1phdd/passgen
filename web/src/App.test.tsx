@@ -11,6 +11,7 @@ const state = vi.hoisted(() => ({
       | null,
     vaultKey: null as Uint8Array | null,
     vaultLocked: true,
+    mfaVerified: false,
     challenge: '',
     mode: 'login' as 'login' | 'register' | 'setup',
     loading: false,
@@ -41,7 +42,7 @@ const state = vi.hoisted(() => ({
   confirm: vi.fn(),
 }))
 
-const totpFixture = { qr_data: 'qr-fixture', uri: 'uri-fixture', secret: 'setup-fixture', backup_codes: ['recovery-fixture'] }
+const totpFixture = { enrollment_id: 'enrollment-fixture', qr_data: 'qr-fixture', uri: 'uri-fixture', secret: 'setup-fixture', backup_codes: ['recovery-fixture'] }
 
 vi.mock('./features/auth/hooks/useAuthFlow', () => ({ useAuthFlow: () => state.auth }))
 vi.mock('./core/api', () => ({ totpAPI: { setup: state.setup, confirm: state.confirm } }))
@@ -56,13 +57,14 @@ vi.mock('./features/vault/components/VaultScreen', () => ({
     </div>
   ),
 }))
-vi.mock('./features/totp/components', () => ({ TotpSetupModal: ({ setup, confirmed, onConfirm }: {
-  setup: typeof totpFixture; confirmed: boolean; onConfirm: React.FormEventHandler
+vi.mock('./features/totp/components', () => ({ TotpSetupModal: ({ setup, confirmed, onConfirm, onClose }: {
+  setup: typeof totpFixture; confirmed: boolean; onConfirm: React.FormEventHandler; onClose: () => void
 }) => (
   <div role="dialog">
     TOTP SETUP
     <output>{confirmed ? setup.backup_codes.join(',') : setup.secret}</output>
     <form onSubmit={onConfirm}><button type="submit">Confirm setup</button></form>
+    <button type="button" onClick={onClose}>Close setup</button>
   </div>
 ) }))
 vi.mock('./features/admin/components', () => ({ AdminModal: ({ onIssuingInvitation }: { onIssuingInvitation?: (pending: boolean) => void }) => (
@@ -76,7 +78,7 @@ const containers: HTMLElement[] = []
 
 beforeEach(() => {
   state.setup.mockReset().mockResolvedValue(totpFixture)
-  state.confirm.mockReset().mockResolvedValue(undefined)
+  state.confirm.mockReset().mockResolvedValue({ enabled: true, mfa_verified: true, csrf_token: 'rotated-csrf' })
 })
 
 afterEach(() => {
@@ -85,6 +87,8 @@ afterEach(() => {
   state.auth.user = { id: 'user-1', username: 'alex', role: 'user', status: 'active', totp_enabled: false }
   state.auth.vaultKey = null
   state.auth.vaultLocked = true
+  state.auth.mfaVerified = false
+  state.auth.csrf = 'csrf'
   state.auth.challenge = ''
   state.auth.mode = 'login'
   state.auth.startup = 'ready'
@@ -130,11 +134,14 @@ describe('App restored authentication state', () => {
 
   it('updates TOTP state without reloading and losing the in-memory vault key', async () => {
     state.auth.vaultKey = new Uint8Array([1])
+    state.auth.markTotpEnabled.mockImplementationOnce((confirmation) => { state.auth.csrf = confirmation.csrf_token })
     const { container } = renderApp()
     await startSetup(container)
     await confirmSetup(container)
 
-    expect(state.auth.markTotpEnabled).toHaveBeenCalledOnce()
+    expect(state.confirm).toHaveBeenCalledWith(totpFixture.enrollment_id, '', 'csrf')
+    expect(state.auth.markTotpEnabled).toHaveBeenCalledWith({ enabled: true, mfa_verified: true, csrf_token: 'rotated-csrf' })
+    expect(container.textContent).toContain('recovery-fixture')
     expect(container.textContent).toContain('VAULT')
   })
 
@@ -257,7 +264,16 @@ describe('App restored authentication state', () => {
     expect(container.querySelector('[role="dialog"]')).toBeNull()
   })
 
+  it('does not open administration when the current session has no MFA proof', () => {
+    state.auth.user = { id: 'user-1', username: 'alex', role: 'admin', status: 'active', totp_enabled: true }
+    state.auth.vaultKey = new Uint8Array([9])
+    const { container } = renderApp()
+    expect(container.querySelector('h1')?.textContent).toBe('Разблокируйте хранилище')
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+  })
+
   it('can open administration after reloading an existing admin entry without overwriting its tab', () => {
+    state.auth.mfaVerified = true
     state.auth.user = { id: 'user-1', username: 'alex', role: 'admin', status: 'active', totp_enabled: true }
     state.auth.vaultKey = new Uint8Array([9])
     const savedRoute = { type: 'admin', tab: 'invitations' }
@@ -354,6 +370,24 @@ describe('App restored authentication state', () => {
     expect(window.history.state?.passgenRoute?.type).toBe('totp-setup')
   })
 
+  it('does not retain an invisible setup route when Forward follows dismissal', async () => {
+    state.auth.vaultKey = new Uint8Array([9])
+    window.history.replaceState({ passgenRoute: { type: 'vault' } }, '')
+    const { container } = renderApp()
+    await startSetup(container)
+    const close = [...container.querySelectorAll('button')].find((button) => button.textContent === 'Close setup')!
+    await act(async () => new Promise<void>((resolve) => {
+      window.addEventListener('popstate', () => resolve(), { once: true })
+      close.click()
+    }))
+    await act(async () => new Promise<void>((resolve) => {
+      window.addEventListener('popstate', () => resolve(), { once: true })
+      window.history.forward()
+    }))
+    expect(container.querySelector('[role="dialog"]')).toBeNull()
+    expect(window.history.state?.passgenRoute).toEqual({ type: 'vault' })
+  })
+
   it('discards confirmed recovery codes when the auth session is cleared outside App', async () => {
     state.auth.vaultKey = new Uint8Array([9])
     const originalUser = state.auth.user
@@ -426,6 +460,7 @@ describe('App restored authentication state', () => {
   })
 
   it('does not close the admin modal via Back while the invitation code is being issued', async () => {
+    state.auth.mfaVerified = true
     state.auth.user = { id: 'user-1', username: 'alex', role: 'admin', status: 'active', totp_enabled: true }
     state.auth.vaultKey = new Uint8Array([9])
     const { container } = renderApp()

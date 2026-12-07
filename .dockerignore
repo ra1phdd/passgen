@@ -7,13 +7,12 @@ logs/
 .cache/
 .superpowers/
 
-.env
-config.json
-config.yaml
-config.yml
-.security.json
-.security.yaml
-.security.yml
+**/.env
+**/.env.*
+**/config.json
+**/config.yaml
+**/config.yml
+**/.security.*
 
 .DS_Store
 
@@ -32,7 +31,6 @@ dist-ssr/
 .superpowers/
 .claude/
 
-deploy/nginx/certs/*.pem
-deploy/data/
+deploy/
 
 passgen.db*

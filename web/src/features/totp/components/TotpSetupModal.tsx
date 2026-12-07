@@ -163,9 +163,11 @@ export function TotpSetupModal({
                 }}
                 onComplete={handleComplete}
                 disabled={loading}
+                invalid={invalidCode || Boolean(error)}
+                describedBy={invalidCode || error ? 'totp-setup-error' : undefined}
               />
               {(invalidCode || error) && (
-                <p className="error" role="alert">{invalidCode ? 'Введите ровно 6 цифр из приложения.' : error}</p>
+                <p id="totp-setup-error" className="error" role="alert">{invalidCode ? 'Введите ровно 6 цифр из приложения.' : error}</p>
               )}
               <p className="muted">После включения сохраните резервные коды: они понадобятся, если вы потеряете доступ к приложению.</p>
               <button className="primary" type="submit" disabled={loading}>

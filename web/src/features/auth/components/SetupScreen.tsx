@@ -97,7 +97,12 @@ export function SetupScreen({
               onChange={(e) => onInviteChange(e.target.value)}
               autoComplete="off"
             />
-            <small id="token-hint" className="field-hint">Одноразовый токен настройки выводится в журнале сервера при первом запуске.</small>
+            <small id="token-hint" className="field-hint">
+              Одноразовый токен настройки доступен в защищённом журнале сервера. Если токен истёк или его нет в журнале, обратитесь к оператору.
+              Если вы оператор и настройка ещё не завершена, перезапустите Passgen с той же базой данных и прежними ключами;
+              убедитесь, что журнал принимает предупреждения (<code>PASSGEN_LOG_LEVEL=warn</code>), и возьмите новый токен из журнала запуска.
+              Не пересылайте токен в чатах и не публикуйте его.
+            </small>
             {form.errorFor('token') && <small id="token-error" className="field-error">{form.errorFor('token')}</small>}
           </label>
 

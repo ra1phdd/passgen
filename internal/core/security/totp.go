@@ -2,8 +2,11 @@ package security
 
 import (
 	"crypto/rand"
+	"crypto/subtle"
 	"errors"
 	"fmt"
+	"strings"
+	"time"
 
 	"github.com/pquerna/otp"
 	"github.com/pquerna/otp/totp"
@@ -43,6 +46,29 @@ func (s *TOTPService) Generate(username string) (secret, uri string, err error) 
 // Verify checks a six-digit code against a decrypted secret.
 func (s *TOTPService) Verify(secret, code string) bool {
 	return totp.Validate(code, secret)
+}
+
+// VerifiedStep returns the matched TOTP counter, or zero when no step matches.
+func (s *TOTPService) VerifiedStep(secret, code string, now time.Time) (int64, error) {
+	const period = 30
+	code = strings.TrimSpace(code)
+	if len(code) != 6 {
+		return 0, nil
+	}
+	current := now.Unix() / period
+	for _, step := range []int64{current + 1, current, current - 1} {
+		if step <= 0 {
+			continue
+		}
+		candidate, err := totp.GenerateCode(secret, time.Unix(step*period, 0))
+		if err != nil {
+			return 0, fmt.Errorf("verify TOTP step: %w", err)
+		}
+		if subtle.ConstantTimeCompare([]byte(candidate), []byte(code)) == 1 {
+			return step, nil
+		}
+	}
+	return 0, nil
 }
 
 // Seal encrypts a TOTP secret for database storage.

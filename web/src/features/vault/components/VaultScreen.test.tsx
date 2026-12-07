@@ -13,7 +13,7 @@ const vaultState = vi.hoisted(() => ({
   createItem: vi.fn(),
   updateItem: vi.fn(),
   deleteItem: vi.fn(),
-  error: '',
+  loadError: '',
   loading: false,
   requestDelete: null as (() => void) | null,
   hasItems: true,
@@ -35,7 +35,9 @@ vi.mock('../hooks/useVault', () => ({
     setSelected: vaultState.setSelected,
     query: '',
     setQuery: vaultState.setQuery,
-    error: vaultState.error,
+    loadError: vaultState.loadError,
+    loadVault: vi.fn(),
+    unreadableCount: 0,
     setError: vaultState.setError,
     loading: vaultState.loading,
     createItem: vaultState.createItem,
@@ -77,6 +79,7 @@ const item: VaultItem = {
   nonce: '',
   ciphertext: '',
   version: 1,
+  revision: 'fixture',
   domain: 'example.com',
   account: 'user',
   rules: { length: 16, digits: true, symbols: true },
@@ -94,7 +97,7 @@ afterEach(() => {
   vaultState.createItem.mockReset()
   vaultState.deleteItem.mockReset()
   vaultState.updateItem.mockReset()
-  vaultState.error = ''
+  vaultState.loadError = ''
   vaultState.loading = false
   vaultState.requestDelete = null
   window.history.replaceState(null, '')
@@ -266,7 +269,7 @@ describe('VaultScreen delete confirmation', () => {
   it('does not describe a failed vault load as an empty vault', () => {
     vaultState.filtered = []
     vaultState.hasItems = false
-    vaultState.error = 'Не удалось загрузить записи'
+    vaultState.loadError = 'Не удалось загрузить записи'
     const container = document.createElement('div')
     document.body.append(container)
     containers.push(container)
@@ -377,7 +380,35 @@ describe('VaultScreen delete confirmation', () => {
     await act(async () => { save.click(); save.click() })
 
     expect(vaultState.updateItem).toHaveBeenCalledOnce()
+    const remove = [...container.querySelectorAll<HTMLButtonElement>('button')].find((button) => button.textContent === 'Удалить запись')!
+    expect(remove.disabled).toBe(true)
+    act(() => remove.click())
+    expect(container.querySelector('[aria-labelledby="delete-confirm-title"]')).toBeNull()
     await act(async () => finishUpdate(item))
+  })
+
+  it('does not rebase a local rule draft onto a newer record implicitly', async () => {
+    const container = document.createElement('div')
+    document.body.append(container)
+    containers.push(container)
+    const root = createRoot(container)
+    roots.push(root)
+    const props = {
+      user: { id: 'user-1', username: 'admin', role: 'admin', totp_enabled: true },
+      vaultKey: new Uint8Array(), csrfToken: 'test-token', onLogout: vi.fn(), onStartTOTP: vi.fn(), onOpenAdmin: vi.fn(),
+    }
+    const render = () => root.render(<ToastProvider><VaultScreen {...props} /></ToastProvider>)
+    act(render)
+    const button = (text: string) => [...container.querySelectorAll<HTMLButtonElement>('button')].find((candidate) => candidate.textContent === text)!
+    act(() => button('Изменить правила').click())
+    expect(container.querySelector('[data-testid="detail-rules"]')?.textContent).toContain('99')
+
+    vaultState.selected = { ...item, revision: 'newer', rules: { ...item.rules, length: 42 } }
+    act(render)
+
+    expect(container.querySelector('[data-testid="detail-rules"]')?.textContent).toContain('42')
+    await act(async () => button('Сохранить изменения').click())
+    expect(vaultState.updateItem).not.toHaveBeenCalled()
   })
 
   it('keeps delete confirmation open while deletion is pending', async () => {
@@ -455,5 +486,39 @@ describe('VaultScreen delete confirmation', () => {
     expect(container.textContent).not.toContain('Запись удалена')
     await act(goBack)
     expect(container.querySelector('[role="dialog"]')).toBeNull()
+  })
+
+  it('keeps the active creation attached to the same browser history dialog', async () => {
+    let finishCreate!: (result: { error: string }) => void
+    vaultState.createItem.mockImplementation(() => new Promise((resolve) => { finishCreate = resolve }))
+    const container = document.createElement('div')
+    document.body.append(container)
+    containers.push(container)
+    const root = createRoot(container)
+    roots.push(root)
+    act(() => root.render(
+      <ToastProvider>
+        <VaultScreen
+          user={{ id: 'user-1', username: 'admin', role: 'admin', totp_enabled: true }}
+          vaultKey={new Uint8Array()}
+          csrfToken="test-token"
+          onLogout={vi.fn()}
+          onStartTOTP={vi.fn()}
+          onOpenAdmin={vi.fn()}
+        />
+      </ToastProvider>
+    ))
+    act(() => container.querySelector<HTMLButtonElement>('.create-button')!.click())
+    const position = window.history.state
+    act(() => container.querySelector<HTMLButtonElement>('[data-testid="create-custom-item"]')!.click())
+    await act(() => new Promise<void>((resolve) => {
+      window.addEventListener('popstate', () => resolve(), { once: true })
+      window.history.back()
+    }))
+
+    expect(window.history.state).toEqual(position)
+    await act(async () => finishCreate({ error: 'Не удалось подтвердить создание' }))
+    expect(vaultState.createItem).toHaveBeenCalledOnce()
+    expect(container.textContent).not.toContain('Запись создана')
   })
 })

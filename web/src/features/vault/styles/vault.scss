@@ -188,6 +188,15 @@
   margin: 0;
 }
 
+.vault-pagination {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: center;
+  gap: var(--space-2);
+  margin-block-start: var(--space-3);
+}
+
 .item-row {
   display: grid;
   width: 100%;

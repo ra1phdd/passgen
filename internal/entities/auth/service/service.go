@@ -18,10 +18,25 @@ import (
 
 const maxSessionsPerUser = 10
 
+const (
+	registrationAttemptTTL       = 5 * time.Minute
+	registrationPendingLimit     = 256
+	registrationPendingPerInvite = 4
+	loginPendingLimit            = 1024
+)
+
+// TOTPChallengeTTL bounds the lifetime of the pending login and its browser cookie.
+const TOTPChallengeTTL = 5 * time.Minute
+
 var (
-	ErrUnauthorized = errors.New("unauthorized")
-	ErrExpired      = errors.New("session or token expired")
-	ErrUnavailable  = errors.New("account unavailable")
+	ErrChallengeCSRF = errors.New("invalid challenge CSRF proof")
+	ErrUnauthorized  = errors.New("unauthorized")
+	ErrExpired       = errors.New("session or token expired")
+	ErrUnavailable   = errors.New("account unavailable")
+	// ErrAccountCreated means registration committed, but no session was issued.
+	ErrAccountCreated = errors.New("account created; sign in to continue")
+	// ErrInfrastructure distinguishes system failures from invalid credentials.
+	ErrInfrastructure = errors.New("authentication infrastructure failure")
 )
 
 // Config contains auth session policy.
@@ -47,14 +62,19 @@ type pendingLogin struct {
 	UserID    string
 	Output    any
 	TOTP      bool
+	CSRFHash  []byte
 	ExpiresAt time.Time
 }
 
 // SessionResult contains raw values used once to establish browser cookies.
 type SessionResult struct {
-	Token     string
-	CSRFToken string
-	User      sqlite.User
+	Token       string
+	CSRFToken   string
+	User        sqlite.User
+	MFAVerified bool
+	SessionID   string
+	IssuedAt    time.Time
+	ExpiresAt   time.Time
 }
 
 // Service implements authentication and account lifecycle use cases.
@@ -70,6 +90,7 @@ type Service struct {
 	setupToken           string
 	setupTokenExpiresAt  time.Time
 	setupInProgress      bool
+	registrationTimer    *time.Timer
 }
 
 // New creates the auth service.
@@ -85,6 +106,7 @@ func New(store *sqlite.Repository, opaqueServer *appopaque.Server, cfg Config, l
 		setupToken:           "",
 		setupTokenExpiresAt:  time.Time{},
 		setupInProgress:      false,
+		registrationTimer:    nil,
 	}
 }
 
@@ -145,36 +167,63 @@ func (s *Service) StartRegistration(ctx context.Context, token, username string,
 		if !validSetupToken {
 			return "", nil, ErrUnauthorized
 		}
+	} else {
+		claim := sqlite.InvitationClaim{TokenHash: HashToken(token), Now: time.Now()}
+		if err := s.store.CheckInvitation(ctx, claim); err != nil {
+			if errors.Is(err, sqlite.ErrInvitationInvalid) {
+				return "", nil, ErrUnauthorized
+			}
+			return "", nil, infrastructureError(err)
+		}
 	}
 	canonicalUsername, err := NormalizeUsername(username)
 	if err != nil {
 		return "", nil, err
 	}
 	if _, err := s.store.FindUserByUsername(ctx, canonicalUsername); err == nil {
-		return "", nil, errors.New("username is already taken")
+		return "", nil, sqlite.ErrUsernameTaken
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		return "", nil, err
+		return "", nil, infrastructureError(err)
 	}
 	credentialID, err := NewToken()
 	if err != nil {
-		return "", nil, err
+		return "", nil, infrastructureError(err)
 	}
 	registrationRequest, err := s.opaque.RegistrationResponse(request, []byte(credentialID.Value))
 	if err != nil {
 		return "", nil, err
 	}
 	id := uuid.NewString()
-	expiresIn := s.config.SetupTTL
+	expiresIn := min(s.config.SetupTTL, registrationAttemptTTL)
 	if !setup {
-		expiresIn = s.config.InviteTTL
+		expiresIn = min(s.config.InviteTTL, registrationAttemptTTL)
 	}
 	s.mu.Lock()
-	s.cleanupExpiredPendingLocked(time.Now())
-	expiresAt := time.Now().Add(expiresIn)
+	defer s.mu.Unlock()
+	now := time.Now()
+	s.cleanupExpiredPendingLocked(now)
+	if !s.registrationHasCapacity(token, setup) {
+		return "", nil, ErrUnauthorized
+	}
+	expiresAt := now.Add(expiresIn)
 	s.pendingRegistrations[id] = pendingRegistration{ID: id, Username: canonicalUsername, CredentialID: []byte(credentialID.Value), SetupToken: token, InviteToken: token, Setup: setup, ExpiresAt: expiresAt}
-	s.mu.Unlock()
-	s.scheduleRegistrationExpiry(id, expiresAt)
+	if s.registrationTimer == nil {
+		s.scheduleRegistrationCleanup(expiresAt)
+	}
 	return id, registrationRequest, nil
+}
+
+func (s *Service) registrationHasCapacity(token string, setup bool) bool {
+	if len(s.pendingRegistrations) >= registrationPendingLimit {
+		return false
+	}
+	var sameToken int
+	for _, pending := range s.pendingRegistrations {
+		if pending.Setup == setup && pending.SetupToken == token {
+			sameToken++
+		}
+	}
+	return sameToken < registrationPendingPerInvite
 }
 
 // CompleteRegistration stores a client OPAQUE record after validating its one-time token.
@@ -209,11 +258,6 @@ func (s *Service) CompleteRegistration(ctx context.Context, transactionID, token
 	if err := s.opaque.ValidateRecord(record); err != nil {
 		return SessionResult{}, fmt.Errorf("validate opaque record: %w", err)
 	}
-	if !setup {
-		if err := s.store.ConsumeInvitation(ctx, HashToken(token), time.Now()); err != nil {
-			return SessionResult{}, ErrUnauthorized
-		}
-	}
 	userID := uuid.NewString()
 	role := "user"
 	if setup {
@@ -223,7 +267,7 @@ func (s *Service) CompleteRegistration(ctx context.Context, transactionID, token
 	if setup {
 		created, err := s.store.CreateFirstUser(ctx, user)
 		if err != nil {
-			return SessionResult{}, err
+			return SessionResult{}, infrastructureError(err)
 		}
 		// Once an account exists, setup is over even if a session cannot be issued.
 		s.mu.Lock()
@@ -232,10 +276,25 @@ func (s *Service) CompleteRegistration(ctx context.Context, transactionID, token
 		if !created {
 			return SessionResult{}, ErrUnauthorized
 		}
-	} else if err := s.store.CreateUser(ctx, user); err != nil {
-		return SessionResult{}, err
+	} else {
+		claim := sqlite.InvitationClaim{TokenHash: HashToken(token), Now: time.Now()}
+		if err := s.store.CreateInvitedUser(ctx, claim, user); err != nil {
+			if errors.Is(err, sqlite.ErrInvitationInvalid) {
+				return SessionResult{}, ErrUnauthorized
+			}
+			if errors.Is(err, sqlite.ErrUsernameTaken) {
+				return SessionResult{}, err
+			}
+			return SessionResult{}, infrastructureError(err)
+		}
 	}
-	return s.createSession(ctx, sqlite.User{ID: userID, Username: pending.Username, Role: role, Status: "active", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: false})
+	publicUser := sqlite.User{ID: userID, Username: pending.Username, Role: role, Status: "active", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: false}
+	session, err := s.issueSession(ctx, sessionAuthentication{User: publicUser, MFA: false, TOTPStep: 0, RecoveryHash: nil})
+	if err != nil {
+		session.User = publicUser
+		return session, fmt.Errorf("%w: %w", ErrAccountCreated, err)
+	}
+	return session, nil
 }
 
 // StartLogin returns a transaction ID and serialized KE2.
@@ -245,20 +304,25 @@ func (s *Service) StartLogin(ctx context.Context, username string, ke1 []byte) (
 		return "", nil, ErrUnauthorized
 	}
 	user, err := s.store.FindUserByUsername(ctx, canonicalUsername)
-	if err != nil || user.Status != "active" {
-		return "", nil, ErrUnauthorized
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", nil, infrastructureError(err)
 	}
-	ke2, output, err := s.opaque.LoginStart(ke1, user.OpaqueRecord, user.CredentialID, []byte(user.Username))
+	var ke2 []byte
+	var output *appopaque.LoginState
+	var owner string
+	if user.Status == "active" {
+		owner = user.ID
+		ke2, output, err = s.opaque.LoginStart(ke1, user.OpaqueRecord, user.CredentialID, []byte(user.Username))
+	} else {
+		ke2, output, err = s.opaque.UnavailableLoginStart(ke1, HashToken(canonicalUsername), []byte(canonicalUsername))
+	}
 	if err != nil {
 		return "", nil, ErrUnauthorized
 	}
 	id := uuid.NewString()
-	s.mu.Lock()
-	s.cleanupExpiredPendingLocked(time.Now())
-	expiresAt := time.Now().Add(5 * time.Minute)
-	s.pendingLogins[id] = pendingLogin{ID: id, UserID: user.ID, Output: output, TOTP: false, ExpiresAt: expiresAt}
-	s.mu.Unlock()
-	s.scheduleLoginExpiry(id, expiresAt)
+	// An overloaded lane still returns the normal start response. The unrecorded
+	// exchange cannot authenticate, and admission does not expose account status.
+	s.admitPendingLogin(pendingLogin{ID: id, UserID: owner, Output: output, TOTP: false, CSRFHash: nil, ExpiresAt: time.Now().Add(TOTPChallengeTTL)})
 	return id, ke2, nil
 }
 
@@ -278,25 +342,33 @@ func (s *Service) FinishLogin(ctx context.Context, transactionID string, ke3 []b
 	if err := s.opaque.LoginFinish(ke3, output); err != nil {
 		return "", SessionResult{}, false, ErrUnauthorized
 	}
+	if pending.UserID == "" {
+		return "", SessionResult{}, false, ErrUnauthorized
+	}
 	user, err := s.store.FindUserByID(ctx, pending.UserID)
-	if err != nil || user.Status != "active" {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return "", SessionResult{}, false, infrastructureError(err)
+	}
+	if user.Status != "active" {
 		return "", SessionResult{}, false, ErrUnavailable
 	}
 	if user.TOTPEnabled {
 		challenge, err := NewToken()
 		if err != nil {
-			return "", SessionResult{}, false, err
+			return "", SessionResult{}, false, infrastructureError(err)
 		}
-		s.mu.Lock()
-		s.cleanupExpiredPendingLocked(time.Now())
-		expiresAt := time.Now().Add(5 * time.Minute)
-		s.pendingLogins[challenge.Value] = pendingLogin{ID: challenge.Value, UserID: user.ID, Output: nil, TOTP: true, ExpiresAt: expiresAt}
-		s.mu.Unlock()
-		s.scheduleLoginExpiry(challenge.Value, expiresAt)
-		var empty SessionResult
-		return challenge.Value, empty, true, nil
+		csrf, err := NewToken()
+		if err != nil {
+			return "", SessionResult{}, false, infrastructureError(err)
+		}
+		if !s.admitPendingLogin(pendingLogin{ID: challenge.Value, UserID: user.ID, Output: nil, TOTP: true, CSRFHash: csrf.Hash, ExpiresAt: time.Now().Add(TOTPChallengeTTL)}) {
+			return "", SessionResult{}, false, ErrUnauthorized
+		}
+		var pendingResult SessionResult
+		pendingResult.CSRFToken = csrf.Value
+		return challenge.Value, pendingResult, true, nil
 	}
-	session, err := s.createSession(ctx, user)
+	session, err := s.issueSession(ctx, sessionAuthentication{User: user, MFA: false, TOTPStep: 0, RecoveryHash: nil})
 	return "", session, false, err
 }
 
@@ -319,15 +391,42 @@ func (s *Service) cleanupExpiredPendingLocked(now time.Time) {
 	}
 }
 
-func (s *Service) scheduleRegistrationExpiry(id string, expiresAt time.Time) {
-	time.AfterFunc(time.Until(expiresAt), func() {
+func (s *Service) scheduleRegistrationCleanup(expiresAt time.Time) {
+	s.registrationTimer = time.AfterFunc(time.Until(expiresAt), func() {
 		s.mu.Lock()
 		defer s.mu.Unlock()
-		pending, ok := s.pendingRegistrations[id]
-		if ok && pending.ExpiresAt.Equal(expiresAt) {
-			delete(s.pendingRegistrations, id)
+		s.registrationTimer = nil
+		s.cleanupExpiredPendingLocked(time.Now())
+		var next time.Time
+		for _, pending := range s.pendingRegistrations {
+			if next.IsZero() || pending.ExpiresAt.Before(next) {
+				next = pending.ExpiresAt
+			}
+		}
+		if !next.IsZero() {
+			s.scheduleRegistrationCleanup(next)
 		}
 	})
+}
+
+func (s *Service) admitPendingLogin(pending pendingLogin) bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.cleanupExpiredPendingLocked(time.Now())
+	// Independent bounded lanes keep decoy work from displacing account exchanges,
+	// or password-stage traffic from displacing challenges already past OPAQUE.
+	var occupied int
+	for _, current := range s.pendingLogins {
+		if current.TOTP == pending.TOTP && (current.UserID == "") == (pending.UserID == "") {
+			occupied++
+			if occupied >= loginPendingLimit {
+				return false
+			}
+		}
+	}
+	s.pendingLogins[pending.ID] = pending
+	s.scheduleLoginExpiry(pending.ID, pending.ExpiresAt)
+	return true
 }
 
 func (s *Service) scheduleLoginExpiry(id string, expiresAt time.Time) {
@@ -341,78 +440,95 @@ func (s *Service) scheduleLoginExpiry(id string, expiresAt time.Time) {
 	})
 }
 
+// TOTPLoginProof identifies a pending login and carries the matching browser proof and second factor.
+type TOTPLoginProof struct {
+	Challenge string
+	CSRF      string
+	Code      string
+}
+
 // FinishTOTP verifies a pending login challenge and creates the session.
-func (s *Service) FinishTOTP(ctx context.Context, challenge, code string, verify func(context.Context, sqlite.User, string) bool) (SessionResult, error) {
+func (s *Service) FinishTOTP(ctx context.Context, proof TOTPLoginProof, verify func(sqlite.User, string) (int64, error)) (SessionResult, error) {
 	s.mu.Lock()
-	pending, ok := s.pendingLogins[challenge]
-	delete(s.pendingLogins, challenge)
+	pending, ok := s.pendingLogins[proof.Challenge]
+	if !ok || !pending.TOTP || !time.Now().Before(pending.ExpiresAt) {
+		s.mu.Unlock()
+		return SessionResult{}, ErrUnauthorized
+	}
+	if proof.CSRF == "" || subtle.ConstantTimeCompare(pending.CSRFHash, HashToken(proof.CSRF)) != 1 {
+		s.mu.Unlock()
+		return SessionResult{}, ErrChallengeCSRF
+	}
+	delete(s.pendingLogins, proof.Challenge)
 	s.mu.Unlock()
-	if !ok || !pending.TOTP || time.Now().After(pending.ExpiresAt) || !verifyForUser(ctx, s.store, pending.UserID, code, verify) {
-		return SessionResult{}, ErrUnauthorized
-	}
 	user, err := s.store.FindUserByID(ctx, pending.UserID)
-	if err != nil || user.Status != "active" {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return SessionResult{}, infrastructureError(err)
+	}
+	if user.Status != "active" || !user.TOTPEnabled {
 		return SessionResult{}, ErrUnauthorized
 	}
-	return s.createSession(ctx, user)
+	if len(user.TOTPSecret) == 0 {
+		return SessionResult{}, infrastructureError(errors.New("active authenticator is missing"))
+	}
+	step, err := verify(user, proof.Code)
+	if err != nil {
+		return SessionResult{}, infrastructureError(err)
+	}
+	var recoveryHash []byte
+	if step == 0 {
+		recoveryHash = HashToken(proof.Code)
+	}
+	return s.issueSession(ctx, sessionAuthentication{User: user, MFA: true, TOTPStep: step, RecoveryHash: recoveryHash})
 }
 
-func verifyForUser(ctx context.Context, store *sqlite.Repository, userID, code string, verify func(context.Context, sqlite.User, string) bool) bool {
-	user, err := store.FindUserByID(ctx, userID)
-	if err != nil || len(user.TOTPSecret) == 0 {
-		return false
-	}
-	return verify(ctx, user, code)
+type sessionAuthentication struct {
+	User         sqlite.User
+	MFA          bool
+	TOTPStep     int64
+	RecoveryHash []byte
 }
 
-func (s *Service) createSession(ctx context.Context, user sqlite.User) (SessionResult, error) {
-	// Serialize the session-count check with insertion so concurrent logins cannot
-	// bypass the per-user session limit within one process.
-	s.mu.Lock()
-	defer s.mu.Unlock()
-
-	// Check existing session count and enforce limit
-	type sessionLister interface {
-		ListSessions(ctx context.Context) ([]sqlite.Session, error)
+func (s *Service) issueSession(ctx context.Context, proof sessionAuthentication) (SessionResult, error) {
+	result, session, err := newSessionCredentials(sessionParams{UserID: proof.User.ID, TTL: s.config.SessionAbsolute, MFAVerified: proof.MFA})
+	if err != nil {
+		return SessionResult{}, infrastructureError(err)
 	}
-
-	if lister, ok := any(s.store).(sessionLister); ok {
-		sessions, err := lister.ListSessions(ctx)
-		if err == nil {
-			userSessionCount := 0
-			var oldestSessionID string
-			oldestCreatedAt := time.Now()
-
-			for _, sess := range sessions {
-				if sess.UserID == user.ID {
-					userSessionCount++
-					if sess.CreatedAt.Before(oldestCreatedAt) {
-						oldestCreatedAt = sess.CreatedAt
-						oldestSessionID = sess.ID
-					}
-				}
-			}
-
-			// If at limit, revoke oldest session
-			if userSessionCount >= maxSessionsPerUser && oldestSessionID != "" {
-				_ = s.store.RevokeSession(ctx, oldestSessionID)
-			}
-		}
+	issue := sqlite.SessionIssue{Session: session, Authenticator: proof.User.TOTPSecret, TOTPStep: proof.TOTPStep, RecoveryHash: proof.RecoveryHash, Idle: s.config.SessionIdle, Limit: maxSessionsPerUser}
+	err = s.store.IssueSession(ctx, issue)
+	if errors.Is(err, sqlite.ErrSessionAccountChanged) || errors.Is(err, sqlite.ErrRecoveryCodeInvalid) || errors.Is(err, sqlite.ErrTOTPStepUsed) {
+		return SessionResult{}, ErrUnauthorized
 	}
+	if err != nil {
+		return SessionResult{}, infrastructureError(err)
+	}
+	result.User = proof.User
+	return result, nil
+}
 
+type sessionParams struct {
+	UserID      string
+	TTL         time.Duration
+	MFAVerified bool
+}
+
+func newSessionCredentials(params sessionParams) (SessionResult, sqlite.Session, error) {
 	token, err := NewToken()
 	if err != nil {
-		return SessionResult{}, err
+		return SessionResult{}, sqlite.Session{}, err
 	}
 	csrf, err := NewToken()
 	if err != nil {
-		return SessionResult{}, err
+		return SessionResult{}, sqlite.Session{}, err
 	}
 	now := time.Now().UTC()
-	if err := s.store.CreateSession(ctx, sqlite.Session{ID: uuid.NewString(), TokenHash: token.Hash, CSRFHash: csrf.Hash, UserID: user.ID, CreatedAt: now, LastSeenAt: now, ExpiresAt: now.Add(s.config.SessionAbsolute)}); err != nil {
-		return SessionResult{}, err
-	}
-	return SessionResult{Token: token.Value, CSRFToken: csrf.Value, User: user}, nil
+	var result SessionResult
+	result.Token, result.CSRFToken, result.MFAVerified = token.Value, csrf.Value, params.MFAVerified
+	result.SessionID, result.IssuedAt, result.ExpiresAt = uuid.NewString(), now, now.Add(params.TTL)
+	return result, sqlite.Session{
+		ID: result.SessionID, TokenHash: token.Hash, CSRFHash: csrf.Hash, UserID: params.UserID,
+		CreatedAt: now, LastSeenAt: now, ExpiresAt: result.ExpiresAt, MFAVerified: params.MFAVerified,
+	}, nil
 }
 
 // ValidateRecord checks that a serialized client record is structurally valid.
@@ -420,28 +536,58 @@ func (s *Service) ValidateRecord(record []byte) error {
 	return s.opaque.ValidateRecord(record)
 }
 
-// ValidateSession authenticates a raw cookie and enforces idle/absolute timeouts.
-// The idle timeout is reset on each request (via TouchSession), but the absolute
-// timeout is NOT extended. A session always expires after SessionAbsolute duration,
-// regardless of activity. This prevents indefinite session lifetime.
+// ValidateSession authenticates a cookie and records activity without extending absolute expiry.
 func (s *Service) ValidateSession(ctx context.Context, rawToken string) (sqlite.User, sqlite.Session, error) {
-	session, err := s.store.FindSession(ctx, HashToken(rawToken))
-	if err != nil {
+	return s.validateSession(ctx, rawToken, true)
+}
+
+// InspectSession validates an existing session without writing or renewing idle time.
+func (s *Service) InspectSession(ctx context.Context, rawToken string) (sqlite.User, sqlite.Session, error) {
+	return s.validateSession(ctx, rawToken, false)
+}
+
+func (s *Service) validateSession(ctx context.Context, rawToken string, touch bool) (sqlite.User, sqlite.Session, error) {
+	if rawToken == "" {
 		return sqlite.User{}, sqlite.Session{}, ErrUnauthorized
 	}
+	session, err := s.store.FindSession(ctx, HashToken(rawToken))
+	if errors.Is(err, sql.ErrNoRows) {
+		return sqlite.User{}, sqlite.Session{}, ErrUnauthorized
+	}
+	if err != nil {
+		return sqlite.User{}, sqlite.Session{}, infrastructureError(err)
+	}
 	now := time.Now()
-	if now.After(session.ExpiresAt) || now.Sub(session.LastSeenAt) > s.config.SessionIdle {
-		_ = s.store.RevokeSession(ctx, session.ID)
+	activity := sqlite.SessionActivity{Now: now, Idle: s.config.SessionIdle}
+	if !activity.Allows(session) {
+		if touch {
+			if err := s.store.RevokeExpiredSession(ctx, session, activity); err != nil {
+				return sqlite.User{}, sqlite.Session{}, infrastructureError(err)
+			}
+		}
 		return sqlite.User{}, sqlite.Session{}, ErrExpired
 	}
 	user, err := s.store.FindUserByID(ctx, session.UserID)
-	if err != nil || user.Status != "active" {
+	if err != nil && !errors.Is(err, sql.ErrNoRows) {
+		return sqlite.User{}, sqlite.Session{}, infrastructureError(err)
+	}
+	if user.Status != "active" {
 		return sqlite.User{}, sqlite.Session{}, ErrUnauthorized
 	}
+	if !touch {
+		return user, session, nil
+	}
 	if err := s.store.TouchSession(ctx, session.ID, now); err != nil {
-		return sqlite.User{}, sqlite.Session{}, err
+		if errors.Is(err, sql.ErrNoRows) {
+			return sqlite.User{}, sqlite.Session{}, ErrUnauthorized
+		}
+		return sqlite.User{}, sqlite.Session{}, infrastructureError(err)
 	}
 	return user, session, nil
+}
+
+func infrastructureError(err error) error {
+	return fmt.Errorf("%w: %w", ErrInfrastructure, err)
 }
 
 // ValidateCSRF compares a request header value to a session's stored hash.

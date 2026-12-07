@@ -34,33 +34,41 @@
 
 ## Быстрый запуск
 
-Нужны Go 1.27.1+, Node.js 22.22.2+ (ветка 22 LTS) или более новая поддерживаемая LTS-ветка, npm и браузер с WebCrypto/WebAssembly.
+Нужны Go 1.27.1+, Node.js 22.22.2+ (ветка 22 LTS) или более новая поддерживаемая LTS-ветка, npm, Make и браузер с WebCrypto/WebAssembly.
 
 ```bash
-cp .env.example .env
-go run ./cmd/opaque-keygen
-openssl rand -hex 32
+(
+  set -eC
+  umask 077
+  mkdir -p "$HOME/.config/passgen-dev-keys"
+  go run ./cmd/opaque-keygen > "$HOME/.config/passgen-dev-keys/opaque_server_material"
+  openssl rand -hex 32 > "$HOME/.config/passgen-dev-keys/totp_encryption_key"
+)
 ```
 
-Первое значение запишите в `PASSGEN_OPAQUE_SERVER_MATERIAL`, второе — в `PASSGEN_TOTP_ENCRYPTION_KEY`. Для локального HTTP установите:
+Выполните блок один раз для новой локальной базы. При следующих запусках используйте те же файлы. Настройте локальный HTTP:
 
-```dotenv
-PASSGEN_PUBLIC_ORIGIN=http://127.0.0.1:8080
-PASSGEN_COOKIE_SECURE=false
-PASSGEN_ALLOW_EPHEMERAL_SECRETS=false
+```bash
+export PASSGEN_OPAQUE_SERVER_MATERIAL="file://$HOME/.config/passgen-dev-keys/opaque_server_material"
+export PASSGEN_TOTP_ENCRYPTION_KEY="file://$HOME/.config/passgen-dev-keys/totp_encryption_key"
+export PASSGEN_PUBLIC_ORIGIN=http://127.0.0.1:8080
+export PASSGEN_COOKIE_SECURE=false
 ```
 
 Соберите frontend и запустите оба Go-сервера:
 
 ```bash
-npm ci --prefix web
-npm run build --prefix web
+make build-frontend
 go run ./cmd/main
 ```
 
 Откройте <http://127.0.0.1:8080>. При пустой базе одноразовый setup-токен генерируется один раз и записывается настроенным логгером. Введите его в форме setup, создайте администратора и сразу настройте TOTP.
 
 Для одноразовой разработки можно использовать `PASSGEN_ALLOW_EPHEMERAL_SECRETS=true`; для постоянного окружения это запрещено.
+
+## Production-развёртывание
+
+Используйте [руководство по развёртыванию](docs/ru/DEPLOYMENT.md) для настройки и запуска Docker Compose. Только Nginx публикует порты 80 и 443; оба Go-сервера доступны внутри сети Compose.
 
 ## Установка
 
@@ -70,52 +78,48 @@ go run ./cmd/main
 
 ### Docker образы
 
-Доступны два Docker образа:
+Для локального HTTP соберите образ из текущих исходников: новый том SQLite будет доступен для записи UID/GID `65532:65532`. Сначала подготовьте [файлы ключей](docs/ru/DEPLOYMENT.md#файлы-ключей). Для публичного доступа рекомендуется Compose с TLS.
 
-**Стандартный образ (корневой путь `/`):**
 ```bash
-docker pull ghcr.io/ra1phdd/passgen:latest
-docker run -d -p 8080:8080 \
-  -e PASSGEN_PUBLIC_ORIGIN=https://your-domain.com \
-  -e PASSGEN_OPAQUE_SERVER_MATERIAL=your-opaque-key \
-  -e PASSGEN_TOTP_ENCRYPTION_KEY=your-totp-key \
-  -v ./data:/app/data \
-  ghcr.io/ra1phdd/passgen:latest
+base_path=               # оставьте пустым для / или укажите /passgen
+secret_dir=/var/lib/passgen-secrets
+docker build --build-arg PASSGEN_BASE_PATH="$base_path" -t passgen:standalone .
+docker run -d --name passgen-standalone \
+  --publish 127.0.0.1:8080:8080 \
+  --env PASSGEN_FRONTEND_ADDR=0.0.0.0:8080 \
+  --env PASSGEN_BACKEND_ADDR=127.0.0.1:8090 \
+  --env PASSGEN_BACKEND_PROXY_URL=http://127.0.0.1:8090 \
+  --env PASSGEN_DATABASE_PATH=/var/lib/passgen/passgen.db \
+  --env PASSGEN_PUBLIC_ORIGIN=http://127.0.0.1:8080 \
+  --env PASSGEN_COOKIE_SECURE=false \
+  --env PASSGEN_BASE_PATH="$base_path" \
+  --env PASSGEN_OPAQUE_SERVER_MATERIAL=file:///run/secrets/opaque_server_material \
+  --env PASSGEN_TOTP_ENCRYPTION_KEY=file:///run/secrets/totp_encryption_key \
+  --mount "type=bind,source=$secret_dir/opaque_server_material,target=/run/secrets/opaque_server_material,readonly" \
+  --mount "type=bind,source=$secret_dir/totp_encryption_key,target=/run/secrets/totp_encryption_key,readonly" \
+  --mount type=volume,source=passgen_standalone_data,target=/var/lib/passgen \
+  passgen:standalone
 ```
 
-**Subpath образ (настроен для `/passgen`):**
-```bash
-docker pull ghcr.io/ra1phdd/passgen-subpath:latest
-docker run -d -p 8080:8080 \
-  -e PASSGEN_PUBLIC_ORIGIN=https://your-domain.com/passgen \
-  -e PASSGEN_BASE_PATH=/passgen \
-  -e PASSGEN_OPAQUE_SERVER_MATERIAL=your-opaque-key \
-  -e PASSGEN_TOTP_ENCRYPTION_KEY=your-totp-key \
-  -v ./data:/app/data \
-  ghcr.io/ra1phdd/passgen-subpath:latest
-```
-
-Или используйте production Docker Compose стек из директории `deploy/`.
+Откройте `http://127.0.0.1:8080` (или `http://127.0.0.1:8080/passgen/`). Значение `Origin` одинаково в обоих режимах. При пересоздании контейнера сохраните именованный том и оба файла ключей. Не подключайте старый каталог без проверки пути к БД и прав доступа.
 
 ### Сборка из исходников
 
-Требования: Go 1.27.1+, Node.js 22.22.2+ (ветка 22 LTS) или более новая поддерживаемая LTS-ветка, npm
+Требования: Go 1.27.1+, Node.js 22.22.2+ (ветка 22 LTS) или более новая поддерживаемая LTS-ветка, npm и Make.
 
 ```bash
 # Клонируйте репозиторий
 git clone https://github.com/ra1phdd/passgen.git
 cd passgen
 
-# Соберите frontend
-npm ci --prefix web
-npm run build --prefix web
+# Соберите frontend и backend
+make build
 
-# Соберите backend
-go build -o passgen ./cmd/main
-
-# Запустите
-./passgen
+# Запустите в оболочке, настроенной в разделе «Быстрый запуск»
+./build/passgen
 ```
+
+При сборке из исходников модуль OPAQUE WASM компилируется заново и упаковывается вместе с JavaScript-обвязкой из того же Go toolchain. Версионируемые файлы в `web/public` остаются без изменений.
 
 ## Документация
 

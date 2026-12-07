@@ -1,6 +1,7 @@
 package ratelimit
 
 import (
+	"context"
 	"encoding/json"
 	"net/http"
 	"sync"
@@ -20,12 +21,15 @@ type Limiter struct {
 }
 
 // New creates a rate limiter that allows r requests per second with burst b.
-func New(r rate.Limit, burst int) *Limiter {
-	return newWithCleanup(r, burst, time.Minute*10)
+// Cleanup stops when ctx is canceled.
+func New(ctx context.Context, r rate.Limit, burst int) *Limiter {
+	limiter := newWithCleanup(r, burst, 10*time.Minute)
+	go limiter.cleanupLoop(ctx)
+	return limiter
 }
 
 func newWithCleanup(r rate.Limit, burst int, cleanup time.Duration) *Limiter {
-	limiter := &Limiter{
+	return &Limiter{
 		mu:       sync.RWMutex{},
 		limiters: make(map[string]*rate.Limiter),
 		rate:     r,
@@ -33,8 +37,6 @@ func newWithCleanup(r rate.Limit, burst int, cleanup time.Duration) *Limiter {
 		cleanup:  cleanup,
 		last:     make(map[string]time.Time),
 	}
-	go limiter.cleanupLoop()
-	return limiter
 }
 
 func (l *Limiter) getLimiter(key string) *rate.Limiter {
@@ -55,19 +57,27 @@ func (l *Limiter) Allow(key string) bool {
 	return l.getLimiter(key).Allow()
 }
 
-func (l *Limiter) cleanupLoop() {
+func (l *Limiter) cleanupLoop(ctx context.Context) {
 	ticker := time.NewTicker(l.cleanup)
 	defer ticker.Stop()
-	for range ticker.C {
-		l.mu.Lock()
-		now := time.Now()
-		for key, lastSeen := range l.last {
-			if now.Sub(lastSeen) > l.cleanup {
-				delete(l.limiters, key)
-				delete(l.last, key)
-			}
+	for {
+		select {
+		case now := <-ticker.C:
+			l.expire(now)
+		case <-ctx.Done():
+			return
 		}
-		l.mu.Unlock()
+	}
+}
+
+func (l *Limiter) expire(now time.Time) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	for key, lastSeen := range l.last {
+		if now.Sub(lastSeen) >= l.cleanup {
+			delete(l.limiters, key)
+			delete(l.last, key)
+		}
 	}
 }
 

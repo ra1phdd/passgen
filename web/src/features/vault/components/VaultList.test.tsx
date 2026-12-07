@@ -20,6 +20,7 @@ const item: VaultItem = {
   nonce: '',
   ciphertext: '',
   version: 1,
+  revision: 'fixture',
   domain: 'example.com',
   account: 'user',
   rules: { length: 16, digits: true, symbols: true },

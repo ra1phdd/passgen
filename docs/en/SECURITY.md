@@ -36,11 +36,13 @@ The composition root applies in-memory IP rate limits to authentication and admi
 
 The first administrator is created with a one-time setup token generated in process memory at startup and emitted once to the configured operator log. It is not stored in SQLite; it expires and is cleared from memory after the administrator session is created. A restart before setup generates a fresh token. Further users require one-time invitations created by an administrator.
 
-TOTP is required for administrators and optional for regular users. Backup codes are generated once, displayed to the user, and stored only as hashes. There is intentionally no recovery channel.
+TOTP is required for administrators and optional for regular users. A TOTP time step is consumed atomically with login session issuance; the same or an older step cannot open another session. Wait for the next code if signing in again immediately. Backup codes are displayed once and stored only as hashes. There is intentionally no other recovery channel.
 
 ## Browser and PWA boundary
 
-The PWA caches only same-origin static shell resources. Service-worker code excludes `/api/` and therefore never caches sessions, ciphertexts, or authentication responses. The browser keeps the current unlock material in IndexedDB for at most 15 minutes of local inactivity, allowing reload without repeating the master password or TOTP challenge. Logout, unauthorized responses, and idle expiry clear it; generation still needs a live authenticated session.
+The service worker has a release-specific allowlist for the public shell and its static resources. It does not cache API responses or `no-store` responses. The active browser flow keeps unlock keys in tab memory and returns to a locked state on reload. Server-side session checks protect API traffic; previously loaded data and locally generated passwords also depend on the browser enforcing its own lock.
+
+The browser clears the in-memory unlock at the earliest of its local inactivity deadline and the last confirmed server idle or absolute deadline. An open visible vault checks the current session about once a minute and when returning to the tab, without extending server idle time. Without a successful server response, the browser cannot know about a remote revocation or newer server activity: it may lock early but does not extend its last confirmed deadline. A suspended page cannot run cleanup until it resumes; on return and before delivering a click or key event, it checks the deadline again. Locking does not undo information already copied or captured outside the app.
 
 The application cannot defend against a fully compromised server that serves a modified JavaScript bundle. Such a server can capture a master password before OPAQUE processing. Protect the deployment host, image supply chain, TLS keys, OPAQUE material, and TOTP key. A separately audited browser extension or offline client would be needed for a stronger server-compromise boundary.
 

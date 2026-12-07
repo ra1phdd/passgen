@@ -30,9 +30,9 @@ func TestUserDeletionCascadesVaultItems(t *testing.T) {
 	}
 
 	// Создаем несколько vault items
-	item1 := Item{ID: "item-1", Nonce: []byte("nonce-1"), Ciphertext: []byte("cipher-1"), Version: 1}
-	item2 := Item{ID: "item-2", Nonce: []byte("nonce-2"), Ciphertext: []byte("cipher-2"), Version: 1}
-	item3 := Item{ID: "item-3", Nonce: []byte("nonce-3"), Ciphertext: []byte("cipher-3"), Version: 1}
+	item1 := Item{ID: "item-1", Nonce: []byte("nonce-1"), Ciphertext: []byte("cipher-1"), Version: 1, Revision: ""}
+	item2 := Item{ID: "item-2", Nonce: []byte("nonce-2"), Ciphertext: []byte("cipher-2"), Version: 1, Revision: ""}
+	item3 := Item{ID: "item-3", Nonce: []byte("nonce-3"), Ciphertext: []byte("cipher-3"), Version: 1, Revision: ""}
 
 	if err := repo.Put(ctx, user.ID, item1); err != nil {
 		t.Fatalf("Put(item1) error = %v", err)
@@ -101,6 +101,7 @@ func TestUserDeletionCascadesSessions(t *testing.T) {
 		CreatedAt:  now,
 		LastSeenAt: now,
 		ExpiresAt:  now.Add(1 * time.Hour),
+		MFAVerified: false,
 	}
 	session2 := Session{
 		ID:         "session-2",
@@ -110,6 +111,7 @@ func TestUserDeletionCascadesSessions(t *testing.T) {
 		CreatedAt:  now,
 		LastSeenAt: now,
 		ExpiresAt:  now.Add(1 * time.Hour),
+		MFAVerified: false,
 	}
 
 	if err := repo.CreateSession(ctx, session1); err != nil {
@@ -394,6 +396,7 @@ func TestMultipleUsersDeletionIsolation(t *testing.T) {
 			Nonce:      []byte("nonce-" + user.ID),
 			Ciphertext: []byte("cipher-" + user.ID),
 			Version:    1,
+			Revision:   "",
 		}
 		if err := repo.Put(ctx, user.ID, item); err != nil {
 			t.Fatalf("Put(%s) error = %v", user.Username, err)

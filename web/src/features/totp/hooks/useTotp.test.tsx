@@ -46,9 +46,9 @@ describe('useTotp setup feedback', () => {
   })
 
   it('starts only one setup request while the first request is pending', async () => {
-    let finishSetup!: (value: { qr_data: string; uri: string; secret: string; backup_codes: string[] }) => void
+    let finishSetup!: (value: { enrollment_id: string; qr_data: string; uri: string; secret: string; backup_codes: string[] }) => void
     api.setup.mockImplementation(() => new Promise((resolve) => { finishSetup = resolve }))
-    const setup = { qr_data: 'qr', uri: 'uri', secret: 'secret', backup_codes: ['backup'] }
+    const setup = { enrollment_id: 'enrollment-fixture', qr_data: 'qr', uri: 'uri', secret: 'secret', backup_codes: ['backup'] }
     let startSetup!: ReturnType<typeof useTotp>['startSetup']
     let loading = false
 
@@ -79,7 +79,7 @@ describe('useTotp setup feedback', () => {
 
   it('keeps a new setup loading when a discarded request settles first', async () => {
     let rejectOldSetup!: (error: Error) => void
-    let finishNewSetup!: (value: { qr_data: string; uri: string; secret: string; backup_codes: string[] }) => void
+    let finishNewSetup!: (value: { enrollment_id: string; qr_data: string; uri: string; secret: string; backup_codes: string[] }) => void
     api.setup.mockImplementationOnce(() => new Promise((_resolve, reject) => { rejectOldSetup = reject }))
     api.setup.mockImplementationOnce(() => new Promise((resolve) => { finishNewSetup = resolve }))
     let state: ReturnType<typeof useTotp>
@@ -102,17 +102,17 @@ describe('useTotp setup feedback', () => {
     expect(state!.error).toBe('')
     expect(state!.totpSetup).toBeNull()
 
-    const setup = { qr_data: 'new-qr', uri: 'new-uri', secret: 'new-fixture', backup_codes: [] }
+    const setup = { enrollment_id: 'new-enrollment', qr_data: 'new-qr', uri: 'new-uri', secret: 'new-fixture', backup_codes: [] }
     await act(async () => finishNewSetup(setup))
     expect(state!.loading).toBe(false)
     expect(state!.totpSetup).toBe(setup)
   })
 
   it('confirms TOTP once and retains issued recovery codes until explicit completion', async () => {
-    let finishConfirm!: () => void
-    const setup = { qr_data: 'qr', uri: 'uri', secret: 'secret', backup_codes: ['test-recovery-code'] }
+    let finishConfirm!: (value: { enabled: true; mfa_verified: true; csrf_token: string }) => void
+    const setup = { enrollment_id: 'enrollment-fixture', qr_data: 'qr', uri: 'uri', secret: 'secret', backup_codes: ['test-recovery-code'] }
     api.setup.mockResolvedValue(setup)
-    api.confirm.mockImplementation(() => new Promise<void>((resolve) => { finishConfirm = resolve }))
+    api.confirm.mockImplementation(() => new Promise((resolve) => { finishConfirm = resolve }))
     const onSuccess = vi.fn()
     let state: ReturnType<typeof useTotp>
 
@@ -136,7 +136,7 @@ describe('useTotp setup feedback', () => {
     })
 
     expect(api.confirm).toHaveBeenCalledOnce()
-    await act(async () => finishConfirm())
+    await act(async () => finishConfirm({ enabled: true, mfa_verified: true, csrf_token: 'rotated' }))
     await expect(firstConfirm).resolves.toBe(true)
     expect(onSuccess).toHaveBeenCalledOnce()
     expect(container.textContent).toBe('setup-open')
@@ -154,7 +154,7 @@ describe('useTotp setup feedback', () => {
   })
 
   it('retains the original setup when the server rejects confirmation', async () => {
-    const setup = { qr_data: 'qr', uri: 'uri', secret: 'secret', backup_codes: ['test-recovery-code'] }
+    const setup = { enrollment_id: 'enrollment-fixture', qr_data: 'qr', uri: 'uri', secret: 'secret', backup_codes: ['test-recovery-code'] }
     api.setup.mockResolvedValue(setup)
     api.confirm.mockRejectedValue(new Error('confirmation rejected'))
     let state: ReturnType<typeof useTotp>

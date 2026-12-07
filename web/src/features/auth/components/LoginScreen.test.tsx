@@ -117,6 +117,34 @@ describe('LoginScreen accessibility', () => {
     expect(container.textContent).toContain('Подготавливаем...')
   })
 
+  it('gives the setup operator a local recovery path without replacing the database', () => {
+    const container = document.body.appendChild(document.createElement('div'))
+    containers.push(container)
+    const root = createRoot(container)
+    roots.push(root)
+
+    act(() => root.render(
+      <SetupScreen
+        username=""
+        master=""
+        invite=""
+        loading={false}
+        error=""
+        onUsernameChange={vi.fn()}
+        onMasterChange={vi.fn()}
+        onInviteChange={vi.fn()}
+        onSubmit={vi.fn()}
+      />,
+    ))
+
+    const hint = container.querySelector('#token-hint')?.textContent
+    expect(hint).toContain('оператору')
+    expect(hint).toContain('перезапустите Passgen с той же базой данных')
+    expect(hint).toContain('PASSGEN_LOG_LEVEL=warn')
+    expect(hint).toContain('защищённом журнале')
+    expect(hint).toContain('Не пересылайте токен')
+  })
+
   it.each([LoginScreen, RegisterScreen, SetupScreen].map((Screen) => ({ Screen, name: Screen.name })))('marks missing fields on $name', ({ Screen }) => {
     const container = document.body.appendChild(document.createElement('div'))
     containers.push(container)

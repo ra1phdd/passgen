@@ -87,8 +87,10 @@ func (c *Config) Validate() error {
 		if !strings.HasPrefix(c.BasePath, "/") {
 			return errors.New("base_path must start with /")
 		}
-		if strings.HasSuffix(c.BasePath, "/") {
-			return errors.New("base_path must not end with /")
+		for segment := range strings.SplitSeq(c.BasePath[1:], "/") {
+			if segment == "" || segment == "." || segment == ".." || strings.ContainsFunc(segment, invalidBasePathRune) {
+				return errors.New("base_path must contain nonempty ASCII URL segments, without dot segments or a trailing slash")
+			}
 		}
 	}
 	if c.SessionIdle <= 0 || c.SessionAbsolute <= 0 || c.SetupTTL <= 0 || c.InviteTTL <= 0 {
@@ -107,6 +109,10 @@ func (c *Config) Validate() error {
 		return errors.New("frontend TLS requires certificate and key")
 	}
 	return nil
+}
+
+func invalidBasePathRune(r rune) bool {
+	return (r < 'a' || r > 'z') && (r < 'A' || r > 'Z') && (r < '0' || r > '9') && !strings.ContainsRune("._~-", r)
 }
 
 // Load reads config, security overlay, dotenv, and process environment.

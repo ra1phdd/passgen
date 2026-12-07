@@ -14,7 +14,7 @@ Use a log collector with access control and a retention period appropriate for a
 
 ## Health and monitoring
 
-`GET /api/health` returns `{"ok":true}` when the API process and SQLite initialization are available. Monitor it through the public frontend origin and alert on non-200 responses, container restarts, filesystem-full conditions, certificate expiry, and repeated database busy/errors.
+`GET /api/health` reports liveness only. `GET /api/ready` returns `200` when the required SQLite tables are readable and the process is not draining, or `503` otherwise. Use the same base path as the application. Check the public HTML and its assets separately: API readiness does not establish that the frontend or TLS works. Alert on non-200 readiness, container restarts, disk-full conditions, certificate expiry, and repeated database errors.
 
 Useful operational signals include:
 
@@ -41,11 +41,23 @@ The OPAQUE material is part of every authentication record's protocol context. R
 
 ### Sessions
 
-Session tokens are revocable. For an incident, revoke sessions through the database or restart with a controlled maintenance action, then require all users to sign in again. Do not delete rows manually without a backup and a documented incident record.
+Session tokens are stored in SQLite. An ordinary process or container restart does **not** revoke them. For a targeted incident, use the administrator's session list and revoke each affected session. Verify that a revoked session can no longer use a protected endpoint; do not copy session cookies into incident notes.
+
+If the scope is uncertain or the administrative channel is compromised, keep public access closed. Have the authorized database operator perform a backed-up, documented revocation of all active sessions before reopening access. An application restart alone is not that operation. If restoring an older database, repeat revocation before exposing the restored service: the snapshot may contain sessions revoked after it was taken.
 
 ## User deletion
 
 The administrator delete endpoint cascades the user's vault records, sessions, invitations, and backup codes. Deletion is irreversible. Take an authorized audit record before deletion if organizational policy requires it, but never export the user's decrypted vault.
+
+## Offline retention
+
+The service does not automatically delete expired sessions or historical audit events. Set the retention cutoff with the appropriate owner, stop the service, and verify a WAL-consistent backup before cleaning a migrated database. On the host, run the following in a checkout matching the deployment, substituting the approved UTC date and absolute path. Start without `--apply`; it previews one bounded batch and changes no records.
+
+```bash
+python3 internal/entities/vault/repository/sqlite/admin_retention.py /absolute/path/to/passgen.db sessions --before YYYY-MM-DD --limit 100
+```
+
+Use `audit` instead of `sessions` for the audit log only if its separate retention policy permits it. Add `--apply` only after reviewing the preview; repeat in bounded batches if necessary. Only dates strictly before the UTC cutoff qualify. Live sessions, records at the cutoff, and unrecognized timestamps are retained. Verify integrity before bringing the service back online.
 
 ## Incident response
 

@@ -285,11 +285,11 @@ func TestPendingRegistrationExpiration(t *testing.T) {
 		t.Fatal("pending registration not found")
 	}
 
-	// Ждем истечения
-	time.Sleep(2 * time.Second)
-
-	// Очищаем истекшие записи
-	svc.cleanupExpiredPending(time.Now())
+	svc.cleanupExpiredPending(now.Add(time.Second - time.Nanosecond))
+	if _, ok := svc.pendingRegistrations[transactionID]; !ok {
+		t.Fatal("pending registration was cleaned up before expiration")
+	}
+	svc.cleanupExpiredPending(now.Add(time.Second))
 
 	// Проверяем что запись удалена
 	if _, ok := svc.pendingRegistrations[transactionID]; ok {

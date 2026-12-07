@@ -1,0 +1,109 @@
+name: Checks
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    env:
+      GOTOOLCHAIN: local
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Read CI tool versions
+        id: tools
+        run: make -s ci-tool-versions >> "$GITHUB_OUTPUT"
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6
+        with:
+          go-version: ${{ steps.tools.outputs.go }}
+          cache: false
+      - uses: actions/setup-node@249970729cb0ef3589644e2896645e5dc5ba9c38 # v6
+        with:
+          node-version: ${{ steps.tools.outputs.node }}
+          package-manager-cache: false
+      - uses: golangci/golangci-lint-action@ba0d7d2ec06a0ea1cb5fa41b2e4a3ab91d21278a # v9
+        with:
+          version: ${{ steps.tools.outputs.golangci-lint }}
+          install-only: true
+          skip-cache: true
+      - name: Run shared code checks
+        run: make check-code
+
+  image:
+    needs: verify
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      # OCI export and load with attached attestations require a containerd image store.
+      # https://docs.docker.com/build/ci/github-actions/multi-platform/#build-and-load-multi-platform-images
+      - uses: docker/setup-docker-action@3f1ab1ab0e29231562e4db4ca600c1a49653bac6 # v5.7.0
+        with:
+          version: v29.8.2
+          daemon-config: '{"features":{"containerd-snapshotter":true}}'
+      - name: Verify OCI evidence and smoke-test both mounts on disposable volumes
+        env:
+          EVIDENCE_DIR: ${{ runner.temp }}/passgen-evidence
+        run: make check-image
+      # Optional run artifacts on main; no registry publication or signing.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && vars.PASSGEN_UPLOAD_OCI_EVIDENCE == 'true'
+        with:
+          name: passgen-oci-evidence-root
+          path: ${{ runner.temp }}/passgen-evidence/root/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: github.event_name == 'push' && vars.PASSGEN_UPLOAD_OCI_EVIDENCE == 'true'
+        with:
+          name: passgen-oci-evidence-subpath
+          path: ${{ runner.temp }}/passgen-evidence/subpath/
+          if-no-files-found: error
+          retention-days: 7
+          compression-level: 0
+
+  attest:
+    needs: image
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main' && vars.PASSGEN_UPLOAD_OCI_EVIDENCE == 'true' && vars.PASSGEN_ATTEST_OCI_EVIDENCE == 'true'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    strategy:
+      matrix:
+        include:
+          - name: root
+            prefix: ''
+          - name: subpath
+            prefix: /passgen
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
+        with:
+          name: passgen-oci-evidence-${{ matrix.name }}
+          path: ${{ runner.temp }}/passgen-attest/${{ matrix.name }}
+      - name: Recheck the archive and attached evidence before attesting
+        env:
+          DIRECTORY: ${{ runner.temp }}/passgen-attest/${{ matrix.name }}
+          PREFIX: ${{ matrix.prefix }}
+        run: python3 -B deploy/tools/image_evidence.py verify "$DIRECTORY" --revision "$GITHUB_SHA" --platform linux/amd64 --prefix "$PREFIX"
+      # https://docs.github.com/en/actions/how-tos/secure-your-work/use-artifact-attestations/use-artifact-attestations
+      - name: Attest the exact tested OCI archive
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4
+        with:
+          subject-path: ${{ runner.temp }}/passgen-attest/${{ matrix.name }}/image.oci.tar

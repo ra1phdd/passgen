@@ -15,47 +15,84 @@ import (
 
 type loginFinishAuthMock struct{}
 
+func (loginFinishAuthMock) InspectSession(context.Context, string) (sqlite.User, sqlite.Session, error) {
+	return sqlite.User{}, sqlite.Session{}, service.ErrUnauthorized
+}
+
 func (loginFinishAuthMock) StartRegistration(context.Context, string, string, []byte, bool) (string, []byte, error) {
 	return "", nil, nil
 }
 func (loginFinishAuthMock) CompleteRegistration(context.Context, string, string, []byte, []byte, bool) (service.SessionResult, error) {
-	return service.SessionResult{Token: "", CSRFToken: "", User: sqlite.User{ID: "", Username: "", Role: "", Status: "", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: false}}, nil
+	return service.SessionResult{Token: "", CSRFToken: "", User: sqlite.User{ID: "", Username: "", Role: "", Status: "", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: false}, MFAVerified: false, SessionID: "", IssuedAt: time.Time{}, ExpiresAt: time.Time{}}, nil
 }
 func (loginFinishAuthMock) StartLogin(context.Context, string, []byte) (string, []byte, error) {
 	return "", nil, nil
 }
 func (loginFinishAuthMock) FinishLogin(context.Context, string, []byte) (string, service.SessionResult, bool, error) {
-	return "challenge-1", service.SessionResult{Token: "", CSRFToken: "", User: sqlite.User{ID: "", Username: "", Role: "", Status: "", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: false}}, true, nil
+	return "challenge-1", service.SessionResult{Token: "", CSRFToken: "fixture-challenge-csrf", User: sqlite.User{ID: "", Username: "", Role: "", Status: "", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: false}, MFAVerified: false, SessionID: "", IssuedAt: time.Time{}, ExpiresAt: time.Time{}}, true, nil
 }
-func (loginFinishAuthMock) FinishTOTP(context.Context, string, string, func(context.Context, sqlite.User, string) bool) (service.SessionResult, error) {
-	return service.SessionResult{Token: "", CSRFToken: "", User: sqlite.User{ID: "", Username: "", Role: "", Status: "", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: false}}, nil
+func (loginFinishAuthMock) FinishTOTP(context.Context, service.TOTPLoginProof, func(sqlite.User, string) (int64, error)) (service.SessionResult, error) {
+	return service.SessionResult{Token: "", CSRFToken: "", User: sqlite.User{ID: "", Username: "", Role: "", Status: "", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: false}, MFAVerified: false, SessionID: "", IssuedAt: time.Time{}, ExpiresAt: time.Time{}}, nil
 }
 func (loginFinishAuthMock) ValidateSession(context.Context, string) (sqlite.User, sqlite.Session, error) {
-	return sqlite.User{ID: "", Username: "", Role: "", Status: "", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: false}, sqlite.Session{ID: "", TokenHash: nil, CSRFHash: nil, UserID: "", CreatedAt: time.Time{}, LastSeenAt: time.Time{}, ExpiresAt: time.Time{}}, nil
+	return sqlite.User{ID: "", Username: "", Role: "", Status: "", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: false}, sqlite.Session{ID: "", TokenHash: nil, CSRFHash: nil, UserID: "", CreatedAt: time.Time{}, LastSeenAt: time.Time{}, ExpiresAt: time.Time{}, MFAVerified: false}, nil
 }
 
 type noopAuditMock struct{}
 
 func (noopAuditMock) Log(context.Context, string, string, string) {}
 
-type adminAuthMock struct{ loginFinishAuthMock }
+type adminAuthMock struct {
+	loginFinishAuthMock
 
-func (adminAuthMock) ValidateSession(context.Context, string) (sqlite.User, sqlite.Session, error) {
-	return sqlite.User{ID: "admin-1", Username: "admin", Role: "admin", Status: "active", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: true}, sqlite.Session{ID: "session-1", TokenHash: nil, CSRFHash: nil, UserID: "admin-1", CreatedAt: time.Time{}, LastSeenAt: time.Time{}, ExpiresAt: time.Time{}}, nil
+	mfaVerified bool
+}
+
+func (m adminAuthMock) ValidateSession(context.Context, string) (sqlite.User, sqlite.Session, error) {
+	return sqlite.User{ID: "admin-1", Username: "admin", Role: "admin", Status: "active", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: true}, sqlite.Session{ID: "session-1", TokenHash: nil, CSRFHash: nil, UserID: "admin-1", CreatedAt: time.Time{}, LastSeenAt: time.Time{}, ExpiresAt: time.Time{}, MFAVerified: m.mfaVerified}, nil
+}
+
+func TestAdminRequiresMFAProofOnCurrentSession(t *testing.T) {
+	t.Parallel()
+	handler := New(adminAuthMock{loginFinishAuthMock: loginFinishAuthMock{}, mfaVerified: false}, &blockStoreMock{EnrollmentStore: nil, status: ""}, nil, noopAuditMock{}, adminTestConfig())
+	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/admin/users", nil)
+	response := httptest.NewRecorder()
+	handler.ServeHTTP(response, request)
+	if response.Code != http.StatusForbidden {
+		t.Fatalf("session without MFA proof: status = %d, want %d", response.Code, http.StatusForbidden)
+	}
 }
 
 type blockStoreMock struct {
+	service.EnrollmentStore
+
 	status string
 }
 
 func (s *blockStoreMock) CountUsers(context.Context) (int, error)                   { return 0, nil }
 func (s *blockStoreMock) CreateInvitation(context.Context, sqlite.Invitation) error { return nil }
-func (s *blockStoreMock) ListUsers(context.Context) ([]sqlite.User, error)          { return nil, nil }
+func (s *blockStoreMock) CreateTargetAuditEvent(context.Context, sqlite.TargetAuditEvent) error {
+	return nil
+}
+func (s *blockStoreMock) ListAdminUsers(context.Context, sqlite.AdminPage) (sqlite.AdminListing[sqlite.User], error) {
+	return sqlite.AdminListing[sqlite.User]{Items: nil, Next: nil}, nil
+}
+func (s *blockStoreMock) ListAdminInvitations(context.Context, sqlite.AdminPage) (sqlite.AdminListing[sqlite.ListedInvitation], error) {
+	return sqlite.AdminListing[sqlite.ListedInvitation]{Items: nil, Next: nil}, nil
+}
+func (s *blockStoreMock) ListAdminSessions(context.Context, sqlite.AdminPage, sqlite.SessionActivity) (sqlite.AdminListing[sqlite.ActiveSession], error) {
+	return sqlite.AdminListing[sqlite.ActiveSession]{Items: nil, Next: nil}, nil
+}
 func (s *blockStoreMock) SetUserStatus(_ context.Context, _, status string) error {
 	s.status = status
 	return nil
 }
-func (s *blockStoreMock) DeleteUser(context.Context, string) error                   { return nil }
+func (s *blockStoreMock) DeleteUserWithAudit(context.Context, string, sqlite.TargetAuditEvent) error {
+	return nil
+}
+func (s *blockStoreMock) RevokeSessionWithAudit(context.Context, string, sqlite.TargetAuditEvent) error {
+	return nil
+}
 func (s *blockStoreMock) RevokeSession(context.Context, string) error                { return nil }
 func (s *blockStoreMock) SetTOTP(context.Context, string, []byte, bool) error        { return nil }
 func (s *blockStoreMock) ReplaceBackupCodes(context.Context, string, [][]byte) error { return nil }
@@ -68,8 +105,8 @@ func (s *blockStoreMock) FindUserByID(context.Context, string) (sqlite.User, err
 
 func TestSetBlockedRejectsInvalidValue(t *testing.T) {
 	t.Parallel()
-	store := &blockStoreMock{status: ""}
-	handler := New(adminAuthMock{loginFinishAuthMock: loginFinishAuthMock{}}, store, nil, noopAuditMock{}, Config{PublicOrigin: "https://passgen.example", SessionIdle: time.Minute, SessionAbsolute: time.Hour, InviteTTL: time.Hour, CookieSecure: false, TLSEnabled: false})
+	store := &blockStoreMock{EnrollmentStore: nil, status: ""}
+	handler := New(adminAuthMock{loginFinishAuthMock: loginFinishAuthMock{}, mfaVerified: true}, store, nil, noopAuditMock{}, Config{PublicOrigin: "https://passgen.example", SessionIdle: time.Minute, SessionAbsolute: time.Hour, InviteTTL: time.Hour, CookieSecure: false, TLSEnabled: false})
 	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "/api/admin/users/user-1/block?value=unexpected", nil)
 	response := httptest.NewRecorder()
 
@@ -89,8 +126,8 @@ func adminTestConfig() Config {
 
 func TestAdminCannotBlockOwnAccount(t *testing.T) {
 	t.Parallel()
-	store := &blockStoreMock{status: ""}
-	handler := New(adminAuthMock{loginFinishAuthMock: loginFinishAuthMock{}}, store, nil, noopAuditMock{}, adminTestConfig())
+	store := &blockStoreMock{EnrollmentStore: nil, status: ""}
+	handler := New(adminAuthMock{loginFinishAuthMock: loginFinishAuthMock{}, mfaVerified: true}, store, nil, noopAuditMock{}, adminTestConfig())
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/admin/users/admin-1/block?value=true", nil)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
@@ -114,7 +151,7 @@ func TestAdminInvitationLifecycleReturnsPublicIDAndUsedStatus(t *testing.T) {
 	if err := store.CreateUser(ctx, sqlite.User{ID: "admin-1", Username: "admin", Role: "admin", Status: "active", OpaqueRecord: []byte("opaque"), CredentialID: []byte("credential"), VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: true}); err != nil {
 		t.Fatal(err)
 	}
-	handler := New(adminAuthMock{loginFinishAuthMock: loginFinishAuthMock{}}, store, nil, noopAuditMock{}, adminTestConfig())
+	handler := New(adminAuthMock{loginFinishAuthMock: loginFinishAuthMock{}, mfaVerified: true}, store, nil, noopAuditMock{}, adminTestConfig())
 
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/admin/invitations", nil))
@@ -152,25 +189,18 @@ func TestAdminInvitationLifecycleReturnsPublicIDAndUsedStatus(t *testing.T) {
 
 type sessionListStoreMock struct{ blockStoreMock }
 
-func (sessionListStoreMock) ListSessions(context.Context) ([]sqlite.Session, error) {
-	return []sqlite.Session{
-		{ID: "session-1", UserID: "admin-1", TokenHash: nil, CSRFHash: nil, CreatedAt: time.Time{}, LastSeenAt: time.Time{}, ExpiresAt: time.Time{}},
-		{ID: "other-session", UserID: "admin-1", TokenHash: nil, CSRFHash: nil, CreatedAt: time.Time{}, LastSeenAt: time.Time{}, ExpiresAt: time.Time{}},
-		{ID: "member-session", UserID: "member-1", TokenHash: nil, CSRFHash: nil, CreatedAt: time.Time{}, LastSeenAt: time.Time{}, ExpiresAt: time.Time{}},
-	}, nil
-}
-
-func (sessionListStoreMock) ListUsers(context.Context) ([]sqlite.User, error) {
-	return []sqlite.User{
-		{ID: "admin-1", Username: "admin", Role: "admin", Status: "active", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: true},
-		{ID: "member-1", Username: "member", Role: "user", Status: "active", OpaqueRecord: nil, CredentialID: nil, VaultEnvelope: nil, TOTPSecret: nil, TOTPEnabled: false},
-	}, nil
+func (sessionListStoreMock) ListAdminSessions(context.Context, sqlite.AdminPage, sqlite.SessionActivity) (sqlite.AdminListing[sqlite.ActiveSession], error) {
+	return sqlite.AdminListing[sqlite.ActiveSession]{Items: []sqlite.ActiveSession{
+		{Session: sqlite.Session{ID: "session-1", UserID: "admin-1", TokenHash: nil, CSRFHash: nil, CreatedAt: time.Time{}, LastSeenAt: time.Time{}, ExpiresAt: time.Time{}, MFAVerified: false}, Username: "admin"},
+		{Session: sqlite.Session{ID: "other-session", UserID: "admin-1", TokenHash: nil, CSRFHash: nil, CreatedAt: time.Time{}, LastSeenAt: time.Time{}, ExpiresAt: time.Time{}, MFAVerified: false}, Username: "admin"},
+		{Session: sqlite.Session{ID: "member-session", UserID: "member-1", TokenHash: nil, CSRFHash: nil, CreatedAt: time.Time{}, LastSeenAt: time.Time{}, ExpiresAt: time.Time{}, MFAVerified: false}, Username: "member"},
+	}, Next: nil}, nil
 }
 
 func TestAdminSessionListIdentifiesExactSessionAndOwner(t *testing.T) {
 	t.Parallel()
-	store := &sessionListStoreMock{status: ""}
-	handler := New(adminAuthMock{loginFinishAuthMock: loginFinishAuthMock{}}, store, nil, noopAuditMock{}, adminTestConfig())
+	store := new(sessionListStoreMock)
+	handler := New(adminAuthMock{loginFinishAuthMock: loginFinishAuthMock{}, mfaVerified: true}, store, nil, noopAuditMock{}, adminTestConfig())
 	request := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/api/admin/sessions", nil)
 	response := httptest.NewRecorder()
 	handler.ServeHTTP(response, request)
@@ -246,13 +276,14 @@ func TestAdminInvitationDTOUsesPublicSnakeCaseMetadata(t *testing.T) {
 func TestAdminSessionDTOUsesPublicSnakeCaseMetadata(t *testing.T) {
 	t.Parallel()
 	session := sqlite.Session{
-		ID:         "session-1",
-		TokenHash:  []byte("session-hash"),
-		CSRFHash:   []byte("csrf-hash"),
-		UserID:     "user-1",
-		CreatedAt:  time.Unix(1, 0).UTC(),
-		LastSeenAt: time.Unix(2, 0).UTC(),
-		ExpiresAt:  time.Unix(3, 0).UTC(),
+		ID:          "session-1",
+		TokenHash:   []byte("session-hash"),
+		CSRFHash:    []byte("csrf-hash"),
+		UserID:      "user-1",
+		CreatedAt:   time.Unix(1, 0).UTC(),
+		LastSeenAt:  time.Unix(2, 0).UTC(),
+		ExpiresAt:   time.Unix(3, 0).UTC(),
+		MFAVerified: false,
 	}
 
 	payload, err := json.Marshal(adminSession(session, "member", false))
@@ -276,7 +307,7 @@ func TestAdminSessionDTOUsesPublicSnakeCaseMetadata(t *testing.T) {
 
 func TestMiddlewareRequiresCSRFForTOTPVerify(t *testing.T) {
 	t.Parallel()
-	handler := &Handler{auth: nil, store: nil, totp: nil, audit: nil, cfg: Config{PublicOrigin: "https://passgen.example", SessionIdle: 0, SessionAbsolute: 0, InviteTTL: 0, CookieSecure: false, TLSEnabled: false}, mux: http.NewServeMux()}
+	handler := &Handler{auth: nil, store: nil, totp: nil, enrollment: nil, audit: nil, cfg: Config{PublicOrigin: "https://passgen.example", SessionIdle: 0, SessionAbsolute: 0, InviteTTL: 0, CookieSecure: false, TLSEnabled: false}, mux: http.NewServeMux()}
 	nextCalled := false
 	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { nextCalled = true })
 	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "https://passgen.example/api/auth/totp/verify", nil)
@@ -295,13 +326,13 @@ func TestMiddlewareRequiresCSRFForTOTPVerify(t *testing.T) {
 
 func TestMiddlewareAcceptsMatchingPreAuthCSRFForTOTPVerify(t *testing.T) {
 	t.Parallel()
-	handler := &Handler{auth: nil, store: nil, totp: nil, audit: nil, cfg: Config{PublicOrigin: "https://passgen.example", SessionIdle: 0, SessionAbsolute: 0, InviteTTL: 0, CookieSecure: false, TLSEnabled: false}, mux: http.NewServeMux()}
+	handler := &Handler{auth: nil, store: nil, totp: nil, enrollment: nil, audit: nil, cfg: Config{PublicOrigin: "https://passgen.example", SessionIdle: 0, SessionAbsolute: 0, InviteTTL: 0, CookieSecure: false, TLSEnabled: false}, mux: http.NewServeMux()}
 	nextCalled := false
 	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) { nextCalled = true })
 	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "https://passgen.example/api/auth/totp/verify", nil)
 	request.Header.Set("Origin", "https://passgen.example")
 	request.Header.Set("X-Csrf-Token", "challenge-csrf")
-	request.Header.Set("Cookie", "csrf=challenge-csrf")
+	request.Header.Set("Cookie", "totp_csrf=challenge-csrf")
 	response := httptest.NewRecorder()
 
 	handler.Middleware(next).ServeHTTP(response, request)
@@ -316,7 +347,7 @@ func TestMiddlewareAcceptsMatchingPreAuthCSRFForTOTPVerify(t *testing.T) {
 
 func TestMiddlewareRequiresSameOriginForPublicMutations(t *testing.T) {
 	t.Parallel()
-	handler := &Handler{auth: nil, store: nil, totp: nil, audit: nil, cfg: Config{PublicOrigin: "https://passgen.example", SessionIdle: 0, SessionAbsolute: 0, InviteTTL: 0, CookieSecure: false, TLSEnabled: false}, mux: http.NewServeMux()}
+	handler := &Handler{auth: nil, store: nil, totp: nil, enrollment: nil, audit: nil, cfg: Config{PublicOrigin: "https://passgen.example", SessionIdle: 0, SessionAbsolute: 0, InviteTTL: 0, CookieSecure: false, TLSEnabled: false}, mux: http.NewServeMux()}
 	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
 	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "https://passgen.example/api/auth/login/start", nil)
 	response := httptest.NewRecorder()
@@ -341,7 +372,7 @@ func TestMiddlewareRequiresSameOriginForPublicMutations(t *testing.T) {
 
 func TestMiddlewareReportsCSRFFailureSeparately(t *testing.T) {
 	t.Parallel()
-	handler := &Handler{auth: loginFinishAuthMock{}, store: nil, totp: nil, audit: nil, cfg: Config{PublicOrigin: "https://passgen.example", SessionIdle: 0, SessionAbsolute: 0, InviteTTL: 0, CookieSecure: false, TLSEnabled: false}, mux: http.NewServeMux()}
+	handler := &Handler{auth: loginFinishAuthMock{}, store: nil, totp: nil, enrollment: nil, audit: nil, cfg: Config{PublicOrigin: "https://passgen.example", SessionIdle: 0, SessionAbsolute: 0, InviteTTL: 0, CookieSecure: false, TLSEnabled: false}, mux: http.NewServeMux()}
 	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "https://passgen.example/api/auth/logout", nil)
 	request.Header.Set("Origin", "https://passgen.example")
 	response := httptest.NewRecorder()
@@ -405,26 +436,44 @@ func TestUnsupportedMethodReturnsStructuredError(t *testing.T) {
 	}
 }
 
-func TestLoginFinishIssuesPreAuthCSRFTokenForTOTPChallenge(t *testing.T) {
+func TestAbandonedTOTPChallengeKeepsSessionCSRFUsable(t *testing.T) {
 	t.Parallel()
-	handler := New(loginFinishAuthMock{}, nil, nil, noopAuditMock{}, Config{PublicOrigin: "https://passgen.example", SessionIdle: time.Minute, SessionAbsolute: time.Hour, InviteTTL: time.Hour, CookieSecure: false, TLSEnabled: false})
-	request := httptest.NewRequestWithContext(context.Background(), http.MethodPost, "https://passgen.example/api/auth/login/finish", strings.NewReader(`{"transaction":"tx","message":"message"}`))
+	const sessionCSRF = "existing-csrf"
+	var session sqlite.Session
+	session.CSRFHash = service.HashToken(sessionCSRF)
+	auth := csrfSessionAuthMock{loginFinishAuthMock: loginFinishAuthMock{}, session: session}
+	handler := New(auth, &blockStoreMock{EnrollmentStore: nil, status: ""}, nil, noopAuditMock{}, adminTestConfig())
+	route := handler.Middleware(handler)
+	begin := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/login/finish", strings.NewReader(`{"transaction":"tx","message":"message"}`))
+	begin.Header.Set("Origin", adminTestConfig().PublicOrigin)
 	response := httptest.NewRecorder()
-
-	handler.loginFinish(response, request)
-
+	route.ServeHTTP(response, begin)
 	if response.Code != http.StatusOK {
-		t.Fatalf("status = %d, want %d", response.Code, http.StatusOK)
-	}
-	if response.Header().Get("Set-Cookie") == "" {
-		t.Fatal("login challenge did not issue a CSRF cookie")
+		t.Fatalf("login challenge status = %d, want 200", response.Code)
 	}
 	var payload map[string]any
 	if err := json.Unmarshal(response.Body.Bytes(), &payload); err != nil {
-		t.Fatalf("decode response: %v", err)
+		t.Fatal(err)
 	}
-	if payload["csrf_token"] == nil || payload["csrf_token"] == "" {
-		t.Fatalf("response = %#v, want csrf_token", payload)
+	cookies := map[string]string{"session": "existing-session", "csrf": sessionCSRF}
+	var cookieResponse http.Response
+	cookieResponse.Header = response.Header()
+	for _, cookie := range cookieResponse.Cookies() {
+		cookies[cookie.Name] = cookie.Value
+	}
+	logout := httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/api/auth/logout", nil)
+	logout.Header.Set("Origin", adminTestConfig().PublicOrigin)
+	logout.Header.Set("X-Csrf-Token", sessionCSRF)
+	for name, value := range cookies {
+		logout.AddCookie(requestCookie(name, value))
+	}
+	response = httptest.NewRecorder()
+	route.ServeHTTP(response, logout)
+	if response.Code != http.StatusNoContent {
+		t.Fatalf("logout after abandoned challenge = %d, want 204", response.Code)
+	}
+	if cookies["totp_csrf"] == "" || cookies["totp_csrf"] != payload["csrf_token"] {
+		t.Fatal("challenge did not issue its own CSRF cookie")
 	}
 }
 
@@ -465,12 +514,13 @@ func TestMiddlewareChecksStoredSessionCSRFHash(t *testing.T) {
 		t.Fatalf("service.NewToken() error = %v", err)
 	}
 	handler := &Handler{
-		auth:  csrfSessionAuthMock{loginFinishAuthMock: loginFinishAuthMock{}, session: sqlite.Session{ID: "", TokenHash: nil, CSRFHash: token.Hash, UserID: "", CreatedAt: time.Time{}, LastSeenAt: time.Time{}, ExpiresAt: time.Time{}}},
-		store: nil,
-		totp:  nil,
-		audit: nil,
-		cfg:   Config{PublicOrigin: "https://passgen.example", SessionIdle: 0, SessionAbsolute: 0, InviteTTL: 0, CookieSecure: false, TLSEnabled: false},
-		mux:   http.NewServeMux(),
+		auth:       csrfSessionAuthMock{loginFinishAuthMock: loginFinishAuthMock{}, session: sqlite.Session{ID: "", TokenHash: nil, CSRFHash: token.Hash, UserID: "", CreatedAt: time.Time{}, LastSeenAt: time.Time{}, ExpiresAt: time.Time{}, MFAVerified: false}},
+		store:      nil,
+		totp:       nil,
+		enrollment: nil,
+		audit:      nil,
+		cfg:        Config{PublicOrigin: "https://passgen.example", SessionIdle: 0, SessionAbsolute: 0, InviteTTL: 0, CookieSecure: false, TLSEnabled: false},
+		mux:        http.NewServeMux(),
 	}
 	next := http.HandlerFunc(func(http.ResponseWriter, *http.Request) {})
 

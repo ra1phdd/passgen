@@ -39,10 +39,11 @@ func TestPasswordGenerationCrossLanguageVector(t *testing.T) {
 		t.Error("GeneratePassword() not deterministic")
 	}
 
-	// Выводим хеш для сверки с TypeScript (добавить аналогичный тест там)
 	hash := sha256.Sum256([]byte(password))
-	t.Logf("Password hash for cross-language verification: %s", hex.EncodeToString(hash[:]))
-	t.Logf("Password: %s (verify this matches TypeScript implementation)", password)
+	const expectedHash = "6d7f4dffab2771678fb9217caed8a34f7254769d601ab62f86ea4b022376616e"
+	if got := hex.EncodeToString(hash[:]); got != expectedHash {
+		t.Fatalf("Go output differs from the frozen TypeScript vector: %s", got)
+	}
 }
 
 // TestPasswordGenerationKnownVectors проверяет несколько известных векторов.

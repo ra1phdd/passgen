@@ -8,6 +8,7 @@ import (
 	"errors"
 	"path/filepath"
 	"testing"
+	"testing/synctest"
 	"time"
 
 	opaquev1 "github.com/bytemare/opaque"
@@ -15,7 +16,7 @@ import (
 	"github.com/ra1phdd/passgen/internal/entities/vault/repository/sqlite"
 )
 
-func TestAuthFlow_SetupAndLogin(t *testing.T) {
+func TestBootstrapSetupTokenLifecycle(t *testing.T) {
 	t.Parallel()
 	store, cleanup := setupTestDB(t)
 	defer cleanup()
@@ -161,8 +162,8 @@ func TestBootstrapSetupTokenIsMemoryOnlyAndConsumedOnAdminSession(t *testing.T) 
 	if _, _, err := store.GetSetupToken(ctx); !errors.Is(err, sql.ErrNoRows) {
 		t.Fatalf("database setup token appeared after registration: %v", err)
 	}
-	if _, _, err := svc.StartRegistration(ctx, token, "second-admin", []byte("invalid"), true); err == nil {
-		t.Fatal("consumed setup token allowed another bootstrap registration")
+	if _, _, err := svc.StartRegistration(ctx, token, "second-admin", registrationRequestFixture(t), true); !errors.Is(err, ErrUnauthorized) {
+		t.Fatalf("consumed setup token with a valid request: %v, want ErrUnauthorized", err)
 	}
 }
 
@@ -306,7 +307,7 @@ func beginBootstrapRegistration(t *testing.T, svc *Service, username string) (st
 	return transaction, token, record.Serialize()
 }
 
-func TestAuthFlow_InviteRegistration(t *testing.T) {
+func TestRepositoryConsumesInvitationOnlyOnce(t *testing.T) {
 	t.Parallel()
 	store, cleanup := setupTestDB(t)
 	defer cleanup()
@@ -361,6 +362,10 @@ func TestAuthFlow_InviteRegistration(t *testing.T) {
 
 func TestAuthFlow_SessionExpiry(t *testing.T) {
 	t.Parallel()
+	synctest.Test(t, verifySessionExpiry)
+}
+
+func verifySessionExpiry(t *testing.T) {
 	store, cleanup := setupTestDB(t)
 	defer cleanup()
 
@@ -407,13 +412,14 @@ func TestAuthFlow_SessionExpiry(t *testing.T) {
 
 	now := time.Now().UTC()
 	session := sqlite.Session{
-		ID:         "sess-1",
-		TokenHash:  sessionToken.Hash,
-		CSRFHash:   csrfToken.Hash,
-		UserID:     user.ID,
-		CreatedAt:  now,
-		LastSeenAt: now,
-		ExpiresAt:  now.Add(cfg.SessionAbsolute),
+		MFAVerified: false,
+		ID:          "sess-1",
+		TokenHash:   sessionToken.Hash,
+		CSRFHash:    csrfToken.Hash,
+		UserID:      user.ID,
+		CreatedAt:   now,
+		LastSeenAt:  now,
+		ExpiresAt:   now.Add(cfg.SessionAbsolute),
 	}
 
 	if err := store.CreateSession(ctx, session); err != nil {
@@ -426,8 +432,8 @@ func TestAuthFlow_SessionExpiry(t *testing.T) {
 		t.Errorf("session should be valid immediately: %v", err)
 	}
 
-	// Wait for idle timeout
-	time.Sleep(150 * time.Millisecond)
+	// This advances the bubble's virtual clock, not wall-clock time.
+	time.Sleep(cfg.SessionIdle + time.Nanosecond)
 
 	// Session should be expired due to idle timeout
 	_, _, err = svc.ValidateSession(ctx, sessionToken.Value)
@@ -475,13 +481,14 @@ func TestAuthFlow_UserDeletion(t *testing.T) {
 	csrfToken, _ := NewToken()
 	now := time.Now().UTC()
 	session := sqlite.Session{
-		ID:         "sess-1",
-		TokenHash:  sessionToken.Hash,
-		CSRFHash:   csrfToken.Hash,
-		UserID:     user.ID,
-		CreatedAt:  now,
-		LastSeenAt: now,
-		ExpiresAt:  now.Add(8 * time.Hour),
+		MFAVerified: false,
+		ID:          "sess-1",
+		TokenHash:   sessionToken.Hash,
+		CSRFHash:    csrfToken.Hash,
+		UserID:      user.ID,
+		CreatedAt:   now,
+		LastSeenAt:  now,
+		ExpiresAt:   now.Add(8 * time.Hour),
 	}
 	if err := store.CreateSession(ctx, session); err != nil {
 		t.Fatal(err)
@@ -515,8 +522,11 @@ func TestAuthFlow_UserDeletion(t *testing.T) {
 
 	// Verify sessions are deleted
 	_, err = store.FindSession(ctx, sessionToken.Hash)
-	if err == nil {
-		t.Error("session should be deleted")
+	if !errors.Is(err, sql.ErrNoRows) {
+		t.Errorf("FindSession() after deletion = %v, want sql.ErrNoRows", err)
+	}
+	if consumed, err := store.ConsumeBackupCode(ctx, user.ID, code.Hash); err != nil || consumed {
+		t.Errorf("ConsumeBackupCode() after deletion = %t, %v; want false, nil", consumed, err)
 	}
 }
 

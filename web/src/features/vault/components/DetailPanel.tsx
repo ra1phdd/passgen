@@ -1,4 +1,4 @@
-import React, { useState, useEffect, useId, useLayoutEffect, useRef } from 'react'
+import React, { useState, useId, useLayoutEffect, useRef } from 'react'
 import { KeyRound, ArrowRight, Check, Trash2, Copy, X } from 'lucide-react'
 import { type PasswordRules } from '../../../generator'
 import { isValidPasswordLength, PASSWORD_LENGTH_MIN, PASSWORD_LENGTH_MAX, usePasswordGeneration } from '../hooks/usePasswordGeneration'
@@ -75,27 +75,6 @@ export function DetailPanel({
     if (request.target === 'reveal' && secret) revealRef.current?.focus()
     if (request.target === 'generate') generateRef.current?.focus()
   }, [selected?.id, secret, generating, generationError])
-
-  // Handle Enter key to generate password
-  useEffect(() => {
-    const handleKeyDown = (e: KeyboardEvent) => {
-      // Don't intercept Enter if user is typing in an input field
-      const target = e.target as HTMLElement
-      if (
-        target.closest('input, textarea, select, button, a, [role="button"], [contenteditable="true"]')
-      ) {
-        return
-      }
-
-      if (e.key === 'Enter' && selected && !secret && !generating && canGenerate) {
-        e.preventDefault()
-        generate()
-      }
-    }
-
-    window.addEventListener('keydown', handleKeyDown)
-    return () => window.removeEventListener('keydown', handleKeyDown)
-  }, [selected, secret, generate, generating, canGenerate])
 
   if (!selected) {
     return (

@@ -34,13 +34,14 @@ func testUser(id, username, role string, totpEnabled bool) sqlite.User {
 
 func testSession(userID string) sqlite.Session {
 	return sqlite.Session{
-		ID:         "sess-1",
-		TokenHash:  nil,
-		CSRFHash:   nil,
-		UserID:     userID,
-		CreatedAt:  time.Time{},
-		LastSeenAt: time.Time{},
-		ExpiresAt:  time.Time{},
+		ID:          "sess-1",
+		TokenHash:   nil,
+		CSRFHash:    nil,
+		UserID:      userID,
+		CreatedAt:   time.Time{},
+		LastSeenAt:  time.Time{},
+		ExpiresAt:   time.Time{},
+		MFAVerified: false,
 	}
 }
 
@@ -62,8 +63,16 @@ type mockRepo struct {
 	items map[string][]sqlite.Item // userID -> items
 }
 
-func (m *mockRepo) List(ctx context.Context, userID string) ([]sqlite.Item, error) {
-	return m.items[userID], nil
+func (m *mockRepo) CreateItem(context.Context, string, sqlite.Item) (string, bool, error) {
+	panic("unexpected create")
+}
+
+func (m *mockRepo) UpdateItem(context.Context, string, sqlite.Item) (string, error) {
+	panic("unexpected update")
+}
+
+func (m *mockRepo) ListPage(_ context.Context, userID string, _ sqlite.VaultPageQuery) (sqlite.VaultPage, error) {
+	return sqlite.VaultPage{Items: m.items[userID], NextCursor: 0, Unreadable: 0}, nil
 }
 
 func (m *mockRepo) Put(ctx context.Context, userID string, item sqlite.Item) error {
@@ -91,10 +100,10 @@ func TestAuthorizationIsolation_UserCannotAccessOtherVaults(t *testing.T) {
 	repo := &mockRepo{
 		items: map[string][]sqlite.Item{
 			"user-1": {
-				{ID: "item-1", Nonce: []byte("nonce-1"), Ciphertext: []byte("cipher-1"), Version: 1},
+				{ID: "item-1", Nonce: []byte("nonce-1"), Ciphertext: []byte("cipher-1"), Version: 1, Revision: "fixture"},
 			},
 			"user-2": {
-				{ID: "item-2", Nonce: []byte("nonce-2"), Ciphertext: []byte("cipher-2"), Version: 1},
+				{ID: "item-2", Nonce: []byte("nonce-2"), Ciphertext: []byte("cipher-2"), Version: 1, Revision: "fixture"},
 			},
 		},
 	}
@@ -131,10 +140,10 @@ func TestAuthorizationIsolation_UserCannotDeleteOtherItems(t *testing.T) {
 	repo := &mockRepo{
 		items: map[string][]sqlite.Item{
 			"user-1": {
-				{ID: "item-1", Nonce: []byte("nonce-1"), Ciphertext: []byte("cipher-1"), Version: 1},
+				{ID: "item-1", Nonce: []byte("nonce-1"), Ciphertext: []byte("cipher-1"), Version: 1, Revision: "fixture"},
 			},
 			"user-2": {
-				{ID: "item-2", Nonce: []byte("nonce-2"), Ciphertext: []byte("cipher-2"), Version: 1},
+				{ID: "item-2", Nonce: []byte("nonce-2"), Ciphertext: []byte("cipher-2"), Version: 1, Revision: "fixture"},
 			},
 		},
 	}
@@ -171,7 +180,7 @@ func TestAuthorizationIsolation_AdminWithoutTOTPCannotAccessVault(t *testing.T) 
 	repo := &mockRepo{
 		items: map[string][]sqlite.Item{
 			"admin-1": {
-				{ID: "item-1", Nonce: []byte("nonce-1"), Ciphertext: []byte("cipher-1"), Version: 1},
+				{ID: "item-1", Nonce: []byte("nonce-1"), Ciphertext: []byte("cipher-1"), Version: 1, Revision: "fixture"},
 			},
 		},
 	}
@@ -208,7 +217,7 @@ func TestAuthorizationIsolation_AdminWithTOTPCanAccessVault(t *testing.T) {
 	repo := &mockRepo{
 		items: map[string][]sqlite.Item{
 			"admin-1": {
-				{ID: "item-1", Nonce: []byte("nonce-1"), Ciphertext: []byte("cipher-1"), Version: 1},
+				{ID: "item-1", Nonce: []byte("nonce-1"), Ciphertext: []byte("cipher-1"), Version: 1, Revision: "fixture"},
 			},
 		},
 	}

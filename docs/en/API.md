@@ -22,29 +22,38 @@ The public API is served by the backend listener and is normally reached through
 
 Registration start accepts `token`, `username`, `message`, and `setup`. Registration finish accepts `token`, `transaction`, `record`, `envelope`, and `setup`. OPAQUE messages, records, and envelopes are raw URL-safe base64 values produced by the bundled WASM client.
 
-Login start accepts `username` and `message`; login finish accepts `transaction` and `message`. A successful login returns `user`, `csrf_token`, and the encrypted vault `envelope`. When TOTP is enabled it first returns `requires_totp: true`, a short-lived `challenge`, and a pre-auth `csrf_token`; the browser sends that token in the `X-CSRF-Token` header when posting the challenge and code to `/api/auth/totp/verify`. TOTP verification returns the authenticated user, session CSRF token, and encrypted vault envelope.
+Login start accepts `username` and `message`; login finish accepts `transaction` and `message`. A successful login returns `user`, `csrf_token`, `mfa_verified` and the encrypted vault `envelope`. When TOTP is enabled, login finish first returns `requires_totp: true`, a five-minute `challenge` and a pre-auth `csrf_token`. For `/api/auth/totp/verify`, send `{"challenge":"…","code":"…"}`, the configured `Origin`, the `totp_csrf` cookie and the matching `X-CSRF-Token` header. The proof is bound to the challenge; a new challenge in the same browser replaces the pre-auth cookie without changing the existing session or its `csrf` cookie. Successful verification issues normal session cookies and returns `mfa_verified: true`.
 
 The web client keeps vault unlock material in memory. After a reload, an active server session can identify the account, but the vault is locked until the master password and, when enabled, a TOTP or backup code are provided again.
 
 ## Authenticated user endpoints
 
-All mutating requests require the `X-CSRF-Token` header to match the `csrf` cookie and the configured public `Origin`.
+Authenticated mutations require the configured public `Origin` and an `X-CSRF-Token` header matching both the `csrf` cookie and the stored session proof.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
-| `GET` | `/api/me` | Return public user metadata. |
+| `GET` | `/api/me` | Return public user metadata and the current session’s `mfa_verified` flag. |
+| `GET` | `/api/auth/session` | Check the current session and read its deadlines without recording activity or setting cookies. |
 | `POST` | `/api/auth/logout` | Revoke the current session and clear cookies. |
-| `POST` | `/api/auth/totp/setup` | Create a TOTP secret, QR data URI, and one-time backup codes. |
-| `POST` | `/api/auth/totp/confirm` | Confirm a six-digit TOTP code and enable TOTP. |
-| `GET` | `/api/vault/items` | Return owner-scoped opaque item metadata and ciphertexts. |
-| `PUT` | `/api/vault/items/{id}` | Create or replace an owner-scoped encrypted record. |
+| `POST` | `/api/auth/totp/setup` | Create a pending attempt; return `enrollment_id`, `secret`, `uri`, `qr_data` and `backup_codes`. |
+| `POST` | `/api/auth/totp/confirm` | Confirm `{"enrollment_id":"…","code":"123456"}` using the same session. |
+| `GET` | `/api/vault/items?limit=64` | Return a page of the caller's encrypted records. Pass `next_cursor` as `cursor` until absent. |
+| `POST` | `/api/vault/items` | Create the record by client-generated `id`; retry the same ID with exactly the same encrypted payload. |
+| `PATCH` | `/api/vault/items/{id}` | Replace only the caller's existing record if the supplied `revision` still matches. |
+| `PUT` | `/api/vault/items/{id}` | Legacy upsert; body `id` must match the path. Do not use for conflict-safe edits. |
 | `DELETE` | `/api/vault/items/{id}` | Delete an owner-scoped encrypted record. |
 
-Vault `PUT` accepts `id`, `nonce`, `ciphertext`, and `version`, all produced in the browser. Vault `GET` returns `{ "items": [...], "envelope": "..." }`; the backend never interprets the ciphertext. Administrators cannot use these endpoints until TOTP is enabled.
+Each setup supersedes the previous pending attempt and expires after ten minutes. The secret and backup codes only become active together when confirmation succeeds. An expired or superseded attempt, an attempt from another session, or setup after TOTP has been enabled returns `409` (`totp_enrollment_changed`). Confirmation atomically revokes the account’s unverified sessions and issues new `session` and `csrf` cookies. The response is `{"enabled":true,"mfa_verified":true,"csrf_token":"…"}`; use the new token for later writes. Save the backup codes from the confirmed setup; the server does not return them again.
+
+Session issuance responses (registration, completed login including TOTP, and TOTP enrollment confirmation) also include `session`; a pre-auth TOTP challenge does not. `GET /api/auth/session` returns the same object directly: `id` is a non-credential session identifier, `server_time_ms`, `expires_at_ms` and `idle_expires_at_ms` are Unix milliseconds, and `idle_timeout_ms` is the configured inactivity interval in milliseconds. Use the earlier of the two expiries. The read is `no-store` and returns `401` if the account or session is no longer active, and `503` if session validation is unavailable. Unlike `/api/me`, it does not extend idle time.
+
+Vault records use base64url `nonce` (12 bytes decoded) and `ciphertext` (16–4096 bytes decoded), format `version` 1 (the default), and an ID up to 128 bytes. `revision` is an opaque edit token, not a format version. POST returns a revision with `201`, or `200` for an exact retry; PATCH returns the new revision. `409` means the record or creation attempt has changed: reload rather than overwrite blindly. SQLite enforces up to 10,000 records and a 16 MiB encrypted payload budget per owner without discarding existing records.
+
+A paged GET returns `items`, with `envelope` on the first page, optional `next_cursor`, and optional `unreadable` count for records not safe to return. The legacy GET without paging arguments returns one complete response only if it fits the legacy limits; otherwise it returns `413` with `vault_pagination_required`, never a silent partial list. The backend does not decrypt the vault.
 
 ## Administrator endpoints
 
-Administrator endpoints require an active administrator session with TOTP enabled. They return metadata only and never return another user's vault records.
+Administrator endpoints require an active administrator account with TOTP enabled **and** MFA verified in the current session. A session without proof, including any session issued before this upgrade, cannot access these endpoints (`403`, `mfa_reauthentication_required` when TOTP is already enabled). Administrators with TOTP already configured must sign in once again using TOTP or a backup code; those without TOTP can complete enrollment before accessing administration. These endpoints return metadata only, never another user’s vault records.
 
 | Method | Path | Purpose |
 | --- | --- | --- |
@@ -56,6 +65,8 @@ Administrator endpoints require an active administrator session with TOTP enable
 | `DELETE` | `/api/admin/sessions/{id}` | Revoke one active session. |
 | `POST` | `/api/admin/users/{id}/block?value=true` | Block or unblock another user. An administrator cannot block their own account. |
 | `DELETE` | `/api/admin/users/{id}` | Cascade-delete a user and owned records. The active administrator cannot delete itself. |
+
+The three administrator list endpoints take `limit` (default 50, maximum 100) and `cursor`. The response retains `users`, `invitations`, or `sessions`, with `next_cursor` only when there is another page. Pass it unchanged to the same endpoint until it is absent. Older clients that ignore the cursor see only the first page. Block/unblock returns `404` for a missing user; revoking a missing or already used invitation is a `204` no-op.
 
 ## Browser contract
 

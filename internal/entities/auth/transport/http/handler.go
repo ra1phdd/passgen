@@ -3,19 +3,22 @@ package http
 import (
 	"context"
 	"crypto/rand"
+	"database/sql"
 	"encoding/base64"
 	"encoding/json"
+	"errors"
 	"io"
+	"log/slog"
 	"net/http"
 	"strconv"
 	"strings"
 	"time"
 
+	"github.com/google/uuid"
 	"github.com/ra1phdd/passgen/internal/core/encoding"
 	"github.com/ra1phdd/passgen/internal/core/security"
 	"github.com/ra1phdd/passgen/internal/entities/auth/service"
 	"github.com/ra1phdd/passgen/internal/entities/vault/repository/sqlite"
-	"github.com/skip2/go-qrcode"
 )
 
 type AuthService interface {
@@ -23,21 +26,23 @@ type AuthService interface {
 	CompleteRegistration(ctx context.Context, transaction, token string, record, envelope []byte, setup bool) (service.SessionResult, error)
 	StartLogin(ctx context.Context, username string, request []byte) (string, []byte, error)
 	FinishLogin(ctx context.Context, transaction string, response []byte) (string, service.SessionResult, bool, error)
-	FinishTOTP(ctx context.Context, challenge, code string, verify func(context.Context, sqlite.User, string) bool) (service.SessionResult, error)
+	FinishTOTP(ctx context.Context, proof service.TOTPLoginProof, verify func(sqlite.User, string) (int64, error)) (service.SessionResult, error)
 	ValidateSession(ctx context.Context, token string) (sqlite.User, sqlite.Session, error)
+	InspectSession(ctx context.Context, token string) (sqlite.User, sqlite.Session, error)
 }
 
 type Store interface {
+	service.EnrollmentStore
 	CountUsers(ctx context.Context) (int, error)
 	CreateInvitation(ctx context.Context, invitation sqlite.Invitation) error
-	ListUsers(ctx context.Context) ([]sqlite.User, error)
+	CreateTargetAuditEvent(ctx context.Context, event sqlite.TargetAuditEvent) error
+	ListAdminUsers(ctx context.Context, page sqlite.AdminPage) (sqlite.AdminListing[sqlite.User], error)
+	ListAdminInvitations(ctx context.Context, page sqlite.AdminPage) (sqlite.AdminListing[sqlite.ListedInvitation], error)
+	ListAdminSessions(ctx context.Context, page sqlite.AdminPage, activity sqlite.SessionActivity) (sqlite.AdminListing[sqlite.ActiveSession], error)
 	SetUserStatus(ctx context.Context, userID, status string) error
-	DeleteUser(ctx context.Context, userID string) error
+	DeleteUserWithAudit(ctx context.Context, userID string, event sqlite.TargetAuditEvent) error
 	RevokeSession(ctx context.Context, sessionID string) error
-	SetTOTP(ctx context.Context, userID string, secret []byte, enabled bool) error
-	ReplaceBackupCodes(ctx context.Context, userID string, hashes [][]byte) error
-	ConsumeBackupCode(ctx context.Context, userID string, codeHash []byte) (bool, error)
-	FindUserByID(ctx context.Context, userID string) (sqlite.User, error)
+	RevokeSessionWithAudit(ctx context.Context, sessionID string, event sqlite.TargetAuditEvent) error
 }
 
 type AuditService interface {
@@ -80,16 +85,18 @@ func adminSession(session sqlite.Session, username string, current bool) adminSe
 }
 
 type Handler struct {
-	auth  AuthService
-	store Store
-	totp  *security.TOTPService
-	audit AuditService
-	cfg   Config
-	mux   *http.ServeMux
+	auth       AuthService
+	store      Store
+	totp       *security.TOTPService
+	enrollment *service.TOTPEnrollment
+	audit      AuditService
+	cfg        Config
+	mux        *http.ServeMux
 }
 
 func New(auth AuthService, store Store, totpService *security.TOTPService, auditService AuditService, cfg Config) *Handler {
-	h := &Handler{auth: auth, store: store, totp: totpService, audit: auditService, cfg: cfg, mux: http.NewServeMux()}
+	policy := service.EnrollmentSessionPolicy{Idle: cfg.SessionIdle, Absolute: cfg.SessionAbsolute}
+	h := &Handler{auth: auth, store: store, totp: totpService, enrollment: service.NewTOTPEnrollment(store, totpService, policy), audit: auditService, cfg: cfg, mux: http.NewServeMux()}
 	h.mux.HandleFunc("GET /api/health", h.health)
 	h.mux.HandleFunc("GET /api/setup/status", h.setupStatus)
 	h.mux.HandleFunc("POST /api/auth/register/start", h.registerStart)
@@ -98,6 +105,7 @@ func New(auth AuthService, store Store, totpService *security.TOTPService, audit
 	h.mux.HandleFunc("POST /api/auth/login/finish", h.loginFinish)
 	h.mux.HandleFunc("POST /api/auth/totp/verify", h.totpVerify)
 	h.mux.HandleFunc("POST /api/auth/logout", h.logout)
+	h.mux.HandleFunc("GET /api/auth/session", h.sessionStatus)
 	h.mux.HandleFunc("GET /api/me", h.me)
 	h.mux.HandleFunc("POST /api/auth/totp/setup", h.totpSetup)
 	h.mux.HandleFunc("POST /api/auth/totp/confirm", h.totpConfirm)
@@ -167,10 +175,19 @@ func (h *Handler) Middleware(next http.Handler) http.Handler {
 				return
 			}
 			csrf := r.Header.Get("X-Csrf-Token")
-			validCSRF := csrf != "" && csrf == cookieValue(r, "csrf")
-			if r.URL.Path != "/api/auth/totp/verify" {
-				_, session, err := h.auth.ValidateSession(r.Context(), cookieValue(r, "session"))
-				validCSRF = validCSRF && err == nil && service.ValidateCSRF(session, csrf)
+			var validCSRF bool
+			if r.URL.Path == "/api/auth/totp/verify" {
+				validCSRF = csrf != "" && csrf == cookieValue(r, "totp_csrf")
+			} else if csrf != "" && csrf == cookieValue(r, "csrf") {
+				user, session, err := h.auth.ValidateSession(r.Context(), cookieValue(r, "session"))
+				if errors.Is(err, service.ErrInfrastructure) {
+					writeAuthUnavailable(w, r, "validate session for CSRF", err)
+					return
+				}
+				validCSRF = err == nil && service.ValidateCSRF(session, csrf)
+				if validCSRF {
+					r = r.WithContext(service.WithVerifiedSession(r.Context(), user, session))
+				}
 			}
 			if !validCSRF {
 				writeErrorCode(w, http.StatusForbidden, "csrf_invalid", "CSRF token is missing or invalid; reload the page and sign in again")
@@ -192,7 +209,7 @@ func (h *Handler) health(w http.ResponseWriter, _ *http.Request) {
 func (h *Handler) setupStatus(w http.ResponseWriter, r *http.Request) {
 	count, err := h.store.CountUsers(r.Context())
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "service unavailable")
+		writeAuthUnavailable(w, r, "read setup status", err)
 		return
 	}
 	writeJSON(w, http.StatusOK, map[string]bool{"setup_required": count == 0})
@@ -217,6 +234,10 @@ func (h *Handler) registerStart(w http.ResponseWriter, r *http.Request) {
 	}
 	transaction, response, err := h.auth.StartRegistration(r.Context(), req.Token, req.Username, message, req.Setup)
 	if err != nil {
+		if errors.Is(err, service.ErrInfrastructure) {
+			writeAuthUnavailable(w, r, "start registration", err)
+			return
+		}
 		writeError(w, http.StatusBadRequest, "cannot start registration")
 		return
 	}
@@ -247,8 +268,21 @@ func (h *Handler) registerFinish(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	session, err := h.auth.CompleteRegistration(r.Context(), req.Transaction, req.Token, record, envelope, req.Setup)
+	if errors.Is(err, service.ErrAccountCreated) {
+		h.audit.Log(r.Context(), session.User.ID, "registration_complete", "success")
+		if req.Setup {
+			h.audit.Log(r.Context(), session.User.ID, "admin_setup", "success")
+		}
+		logAuthFailure(w, r, "issue registration session", err)
+		writeErrorCode(w, http.StatusServiceUnavailable, "account_created_sign_in", "Аккаунт создан. Войдите, чтобы продолжить.")
+		return
+	}
 	if err != nil {
 		h.audit.Log(r.Context(), "", "registration_complete", "failed")
+		if errors.Is(err, service.ErrInfrastructure) {
+			writeAuthUnavailable(w, r, "complete registration", err)
+			return
+		}
 		writeError(w, http.StatusBadRequest, "cannot complete registration")
 		return
 	}
@@ -257,7 +291,7 @@ func (h *Handler) registerFinish(w http.ResponseWriter, r *http.Request) {
 		h.audit.Log(r.Context(), session.User.ID, "admin_setup", "success")
 	}
 	h.setSession(w, session)
-	writeJSON(w, http.StatusCreated, map[string]any{"user": publicUser(session.User), "csrf_token": session.CSRFToken, "requires_totp_setup": req.Setup})
+	writeJSON(w, http.StatusCreated, map[string]any{"user": publicUser(session.User), "mfa_verified": session.MFAVerified, "csrf_token": session.CSRFToken, "requires_totp_setup": req.Setup, "session": h.issuedSessionDeadline(session)})
 }
 
 type loginStartRequest struct {
@@ -277,6 +311,10 @@ func (h *Handler) loginStart(w http.ResponseWriter, r *http.Request) {
 	}
 	transaction, response, err := h.auth.StartLogin(r.Context(), req.Username, message)
 	if err != nil {
+		if errors.Is(err, service.ErrInfrastructure) {
+			writeAuthUnavailable(w, r, "start login", err)
+			return
+		}
 		writeError(w, http.StatusUnauthorized, "Неверный логин или пароль")
 		return
 	}
@@ -301,22 +339,21 @@ func (h *Handler) loginFinish(w http.ResponseWriter, r *http.Request) {
 	challenge, session, needsTOTP, err := h.auth.FinishLogin(r.Context(), req.Transaction, message)
 	if err != nil {
 		h.audit.Log(r.Context(), "", "login", "failed")
+		if errors.Is(err, service.ErrInfrastructure) {
+			writeAuthUnavailable(w, r, "finish login", err)
+			return
+		}
 		writeError(w, http.StatusUnauthorized, "Неверный логин или пароль")
 		return
 	}
 	if needsTOTP {
-		csrfToken, err := randomCSRFToken()
-		if err != nil {
-			writeError(w, http.StatusInternalServerError, "cannot create login challenge")
-			return
-		}
-		h.setCSRFToken(w, csrfToken)
-		writeJSON(w, http.StatusOK, map[string]any{"requires_totp": true, "challenge": challenge, "csrf_token": csrfToken})
+		http.SetCookie(w, &http.Cookie{Name: "totp_csrf", Value: session.CSRFToken, Path: "/", Quoted: false, Domain: "", Expires: time.Time{}, RawExpires: "", MaxAge: int(service.TOTPChallengeTTL.Seconds()), Secure: h.cfg.CookieSecure, HttpOnly: true, SameSite: http.SameSiteStrictMode, Partitioned: false, Raw: "", Unparsed: nil})
+		writeJSON(w, http.StatusOK, map[string]any{"requires_totp": true, "challenge": challenge, "csrf_token": session.CSRFToken})
 		return
 	}
 	h.audit.Log(r.Context(), session.User.ID, "login", "success")
 	h.setSession(w, session)
-	writeJSON(w, http.StatusOK, map[string]any{"user": publicUser(session.User), "csrf_token": session.CSRFToken, "envelope": encoding.EncodeRawURL(session.User.VaultEnvelope)})
+	h.writeLoginSession(w, session)
 }
 
 func (h *Handler) totpVerify(w http.ResponseWriter, r *http.Request) {
@@ -327,32 +364,51 @@ func (h *Handler) totpVerify(w http.ResponseWriter, r *http.Request) {
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	session, err := h.auth.FinishTOTP(r.Context(), req.Challenge, req.Code, func(ctx context.Context, user sqlite.User, value string) bool {
-		secret, decryptErr := h.totp.Open(user.TOTPSecret, user.ID)
-		if decryptErr == nil && h.totp.Verify(secret, value) {
-			return true
+	proof := service.TOTPLoginProof{Challenge: req.Challenge, CSRF: r.Header.Get("X-Csrf-Token"), Code: req.Code}
+	session, err := h.auth.FinishTOTP(r.Context(), proof, func(user sqlite.User, value string) (int64, error) {
+		if len(strings.TrimSpace(value)) != 6 {
+			return 0, nil // Recovery codes do not depend on decrypting the TOTP secret.
 		}
-		consumed, consumeErr := h.store.ConsumeBackupCode(ctx, user.ID, service.HashToken(value))
-		return consumeErr == nil && consumed
+		secret, decryptErr := h.totp.Open(user.TOTPSecret, user.ID)
+		if decryptErr != nil {
+			return 0, decryptErr
+		}
+		return h.totp.VerifiedStep(secret, value, time.Now())
 	})
 	if err != nil {
 		h.audit.Log(r.Context(), "", "totp_verify", "failed")
+		if errors.Is(err, service.ErrChallengeCSRF) {
+			writeErrorCode(w, http.StatusForbidden, "csrf_invalid", "Login challenge changed; sign in again")
+			return
+		}
+		if errors.Is(err, service.ErrInfrastructure) {
+			writeAuthUnavailable(w, r, "verify login second factor", err)
+			return
+		}
 		writeError(w, http.StatusUnauthorized, "Код введён неверно")
 		return
 	}
 	h.audit.Log(r.Context(), session.User.ID, "totp_verify", "success")
 	h.audit.Log(r.Context(), session.User.ID, "login", "success")
 	h.setSession(w, session)
-	writeJSON(w, http.StatusOK, map[string]any{"user": publicUser(session.User), "csrf_token": session.CSRFToken, "envelope": encoding.EncodeRawURL(session.User.VaultEnvelope)})
+	h.writeLoginSession(w, session)
+}
+
+func (h *Handler) writeLoginSession(w http.ResponseWriter, session service.SessionResult) {
+	writeJSON(w, http.StatusOK, map[string]any{"user": publicUser(session.User), "mfa_verified": session.MFAVerified, "csrf_token": session.CSRFToken, "envelope": encoding.EncodeRawURL(session.User.VaultEnvelope), "session": h.issuedSessionDeadline(session)})
 }
 
 func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 	raw := cookieValue(r, "session")
 	if raw != "" {
-		_, session, err := h.auth.ValidateSession(r.Context(), raw)
+		_, session, err := h.requestSession(r)
+		if errors.Is(err, service.ErrInfrastructure) {
+			writeAuthUnavailable(w, r, "validate logout session", err)
+			return
+		}
 		if err == nil {
 			if revokeErr := h.store.RevokeSession(r.Context(), session.ID); revokeErr != nil {
-				writeError(w, http.StatusInternalServerError, "cannot end session")
+				writeAuthUnavailable(w, r, "revoke logout session", revokeErr)
 				return
 			}
 		}
@@ -362,118 +418,85 @@ func (h *Handler) logout(w http.ResponseWriter, r *http.Request) {
 }
 
 func (h *Handler) me(w http.ResponseWriter, r *http.Request) {
-	user, ok := h.requireUser(w, r)
+	user, session, ok := h.requireUserSession(w, r)
 	if !ok {
 		return
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"user": publicUser(user)})
+	writeJSON(w, http.StatusOK, map[string]any{"user": publicUser(user), "mfa_verified": session.MFAVerified})
 }
 
 func (h *Handler) totpSetup(w http.ResponseWriter, r *http.Request) {
-	user, ok := h.requireUser(w, r)
+	user, session, ok := h.requireUserSession(w, r)
 	if !ok {
 		return
 	}
-
-	// Prevent re-setup if TOTP already enabled
-	if user.TOTPEnabled {
-		writeError(w, http.StatusBadRequest, "two-factor authentication is already enabled")
-		return
-	}
-
-	secret, uri, err := h.totp.Generate(user.Username)
+	setup, err := h.enrollment.Start(r.Context(), user, session.ID)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "cannot create two-factor setup")
+		writeEnrollmentError(w, r, err)
 		return
 	}
-	encrypted, err := h.totp.Seal(secret, user.ID)
-	if err != nil || h.store.SetTOTP(r.Context(), user.ID, encrypted, false) != nil {
-		writeError(w, http.StatusInternalServerError, "cannot save two-factor setup")
-		return
-	}
-	qr, err := qrcode.Encode(uri, qrcode.Medium, 240)
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "cannot create QR code")
-		return
-	}
-	backupCodes := make([]string, 10)
-	hashes := make([][]byte, 0, len(backupCodes))
-	for index := range backupCodes {
-		code, tokenErr := service.NewToken()
-		if tokenErr != nil {
-			writeError(w, http.StatusInternalServerError, "cannot create recovery codes")
-			return
-		}
-		backupCodes[index] = code.Value
-		hashes = append(hashes, code.Hash)
-	}
-	if err := h.store.ReplaceBackupCodes(r.Context(), user.ID, hashes); err != nil {
-		writeError(w, http.StatusInternalServerError, "cannot save recovery codes")
-		return
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"secret": secret, "uri": uri, "qr_data": "data:image/png;base64," + base64.StdEncoding.EncodeToString(qr), "backup_codes": backupCodes})
+	writeJSON(w, http.StatusOK, setup)
 }
 
 func (h *Handler) totpConfirm(w http.ResponseWriter, r *http.Request) {
-	user, ok := h.requireUser(w, r)
+	user, session, ok := h.requireUserSession(w, r)
 	if !ok {
 		return
 	}
 	var req struct {
+		ID   string `json:"enrollment_id"`
 		Code string `json:"code"`
 	}
 	if !decodeJSON(w, r, &req) {
 		return
 	}
-	stored, ok := h.store.(interface {
-		FindUserByID(ctx context.Context, userID string) (sqlite.User, error)
-	})
-	if !ok {
-		writeError(w, http.StatusInternalServerError, "service unavailable")
+	if _, err := uuid.Parse(req.ID); err != nil || len(req.ID) != 36 {
+		writeError(w, http.StatusBadRequest, "invalid enrollment_id")
 		return
 	}
-	current, err := stored.FindUserByID(r.Context(), user.ID)
+	key := sqlite.TOTPEnrollmentKey{UserID: user.ID, SessionID: session.ID, ID: req.ID}
+	verified, err := h.enrollment.Confirm(r.Context(), key, req.Code)
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "service unavailable")
-		return
-	}
-	secret, err := h.totp.Open(current.TOTPSecret, user.ID)
-	if err != nil || !h.totp.Verify(secret, req.Code) {
 		h.audit.Log(r.Context(), user.ID, "totp_enable", "failed")
-		writeError(w, http.StatusBadRequest, "Код введён неверно")
+		writeEnrollmentError(w, r, err)
 		return
 	}
-	if err := h.store.SetTOTP(r.Context(), user.ID, current.TOTPSecret, true); err != nil {
-		writeError(w, http.StatusInternalServerError, "cannot enable two-factor authentication")
-		return
-	}
+	h.setSession(w, verified)
 	h.audit.Log(r.Context(), user.ID, "totp_enable", "success")
-	writeJSON(w, http.StatusOK, map[string]bool{"enabled": true})
+	writeJSON(w, http.StatusOK, map[string]any{"enabled": true, "mfa_verified": verified.MFAVerified, "csrf_token": verified.CSRFToken, "session": h.issuedSessionDeadline(verified)})
+}
+
+func writeEnrollmentError(w http.ResponseWriter, r *http.Request, err error) {
+	switch {
+	case errors.Is(err, sqlite.ErrTOTPEnrollmentChanged):
+		writeErrorCode(w, http.StatusConflict, "totp_enrollment_changed", "Настройка 2FA больше не актуальна. Закройте окно и начните настройку заново или войдите снова, если 2FA уже включена.")
+	case errors.Is(err, service.ErrInvalidTOTPCode):
+		writeError(w, http.StatusBadRequest, "Код введён неверно")
+	default:
+		writeAuthUnavailable(w, r, "complete two-factor setup", err)
+	}
 }
 
 func (h *Handler) adminUsers(w http.ResponseWriter, r *http.Request) {
-	user, ok := h.requireAdmin(w, r)
+	_, ok := h.requireAdmin(w, r)
 	if !ok {
 		return
 	}
-	_ = user
-	store, ok := h.store.(interface {
-		ListUsers(ctx context.Context) ([]sqlite.User, error)
-	})
+	page, ok := readAdminPage(w, r, "users")
 	if !ok {
-		writeError(w, http.StatusInternalServerError, "service unavailable")
 		return
 	}
-	users, err := store.ListUsers(r.Context())
+	users, err := h.store.ListAdminUsers(r.Context(), page)
 	if err != nil {
+		logAuthFailure(w, r, "list users", err)
 		writeError(w, http.StatusInternalServerError, "cannot list users")
 		return
 	}
-	result := make([]map[string]any, 0, len(users))
-	for _, item := range users {
+	result := make([]map[string]any, 0, len(users.Items))
+	for _, item := range users.Items {
 		result = append(result, publicUser(item))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"users": result})
+	writeAdminPage(w, "users", result, users.Next)
 }
 
 func (h *Handler) createInvitation(w http.ResponseWriter, r *http.Request) {
@@ -518,15 +541,24 @@ func (h *Handler) setBlocked(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "cannot block your own administrator account")
 		return
 	}
-	store, ok := h.store.(interface {
-		SetUserStatus(ctx context.Context, userID, status string) error
-	})
-	if !ok || store.SetUserStatus(r.Context(), targetID, status) != nil {
-		h.audit.Log(r.Context(), admin.ID, action, "failed")
+	err := h.store.SetUserStatus(r.Context(), targetID, status)
+	event := sqlite.TargetAuditEvent{ActorUserID: admin.ID, Action: action, Result: "success", TargetType: "user", TargetID: targetID, RequestID: ""}
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		event.Result = "failed"
+		h.logAdminAction(w, r, event)
+		writeErrorCode(w, http.StatusNotFound, "user_not_found", "User not found")
+		return
+	case errors.Is(err, sqlite.ErrUserStatusUnchanged):
+		event.Result = "no_op"
+	case err != nil:
+		event.Result = "failed"
+		h.logAdminAction(w, r, event)
+		logAuthFailure(w, r, action, err)
 		writeError(w, http.StatusInternalServerError, "cannot update user")
 		return
 	}
-	h.audit.Log(r.Context(), admin.ID, action, "success")
+	h.logAdminAction(w, r, event)
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -540,15 +572,14 @@ func (h *Handler) deleteUser(w http.ResponseWriter, r *http.Request) {
 		writeError(w, http.StatusBadRequest, "cannot delete the active administrator")
 		return
 	}
-	store, ok := h.store.(interface {
-		DeleteUser(ctx context.Context, userID string) error
-	})
-	if !ok || store.DeleteUser(r.Context(), targetID) != nil {
-		h.audit.Log(r.Context(), admin.ID, "user_delete", "failed")
+	event := adminAction(w, sqlite.TargetAuditEvent{ActorUserID: admin.ID, Action: "user_delete", Result: "", TargetType: "user", TargetID: targetID, RequestID: ""})
+	if err := h.store.DeleteUserWithAudit(r.Context(), targetID, event); err != nil {
+		event.Result = "failed"
+		h.logAdminAction(w, r, event)
+		logAuthFailure(w, r, event.Action, err)
 		writeError(w, http.StatusInternalServerError, "cannot delete user")
 		return
 	}
-	h.audit.Log(r.Context(), admin.ID, "user_delete", "success")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -558,16 +589,58 @@ func (h *Handler) revokeInvitation(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	invitationID := r.PathValue("id")
+	event := sqlite.TargetAuditEvent{ActorUserID: admin.ID, Action: "invitation_revoke", Result: "success", TargetType: "invitation", TargetID: invitationID, RequestID: ""}
 	store, ok := h.store.(interface {
 		RevokeInvitation(ctx context.Context, invitationID string) error
 	})
-	if !ok || store.RevokeInvitation(r.Context(), invitationID) != nil {
-		h.audit.Log(r.Context(), admin.ID, "invitation_revoke", "failed")
+	if !ok {
+		event.Result = "failed"
+		h.logAdminAction(w, r, event)
 		writeError(w, http.StatusInternalServerError, "cannot revoke invitation")
 		return
 	}
-	h.audit.Log(r.Context(), admin.ID, "invitation_revoke", "success")
+	err := store.RevokeInvitation(r.Context(), invitationID)
+	switch {
+	case errors.Is(err, sql.ErrNoRows):
+		event.Result = "no_op"
+	case err != nil:
+		event.Result = "failed"
+		h.logAdminAction(w, r, event)
+		logAuthFailure(w, r, event.Action, err)
+		writeError(w, http.StatusInternalServerError, "cannot revoke invitation")
+		return
+	}
+	h.logAdminAction(w, r, event)
 	w.WriteHeader(http.StatusNoContent)
+}
+
+func adminAction(w http.ResponseWriter, event sqlite.TargetAuditEvent) sqlite.TargetAuditEvent {
+	event.RequestID = uuid.NewString()
+	w.Header().Set("X-Request-ID", event.RequestID)
+	// Only log the formats generated for public IDs, not arbitrary path text or
+	// the longer invitation credential a client might send by mistake.
+	switch event.TargetType {
+	case "user", "session":
+		if _, err := uuid.Parse(event.TargetID); err != nil || len(event.TargetID) != 36 {
+			event.TargetID = ""
+		}
+	case "invitation":
+		if len(event.TargetID) != base64.RawURLEncoding.EncodedLen(16) {
+			event.TargetID = ""
+		} else if raw, err := base64.RawURLEncoding.Strict().DecodeString(event.TargetID); err != nil || len(raw) != 16 {
+			event.TargetID = ""
+		}
+	}
+	return event
+}
+
+func (h *Handler) logAdminAction(w http.ResponseWriter, r *http.Request, event sqlite.TargetAuditEvent) {
+	if event.RequestID == "" {
+		event = adminAction(w, event)
+	}
+	if err := h.store.CreateTargetAuditEvent(r.Context(), event); err != nil {
+		slog.ErrorContext(r.Context(), "write admin audit event", "action", event.Action, "result", event.Result, "request_id", event.RequestID, "error", err)
+	}
 }
 
 func (h *Handler) revokeSession(w http.ResponseWriter, r *http.Request) {
@@ -576,12 +649,14 @@ func (h *Handler) revokeSession(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	sessionID := r.PathValue("id")
-	if err := h.store.RevokeSession(r.Context(), sessionID); err != nil {
-		h.audit.Log(r.Context(), admin.ID, "session_revoke", "failed")
+	event := adminAction(w, sqlite.TargetAuditEvent{ActorUserID: admin.ID, Action: "session_revoke", Result: "", TargetType: "session", TargetID: sessionID, RequestID: ""})
+	if err := h.store.RevokeSessionWithAudit(r.Context(), sessionID, event); err != nil {
+		event.Result = "failed"
+		h.logAdminAction(w, r, event)
+		logAuthFailure(w, r, event.Action, err)
 		writeError(w, http.StatusInternalServerError, "cannot revoke session")
 		return
 	}
-	h.audit.Log(r.Context(), admin.ID, "session_revoke", "success")
 	w.WriteHeader(http.StatusNoContent)
 }
 
@@ -590,23 +665,21 @@ func (h *Handler) listInvitations(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	store, ok := h.store.(interface {
-		ListInvitations(ctx context.Context) ([]sqlite.ListedInvitation, error)
-	})
+	page, ok := readAdminPage(w, r, "invitations")
 	if !ok {
-		writeError(w, http.StatusInternalServerError, "service unavailable")
 		return
 	}
-	invitations, err := store.ListInvitations(r.Context())
+	invitations, err := h.store.ListAdminInvitations(r.Context(), page)
 	if err != nil {
+		logAuthFailure(w, r, "list invitations", err)
 		writeError(w, http.StatusInternalServerError, "cannot list invitations")
 		return
 	}
-	response := make([]adminInvitationDTO, 0, len(invitations))
-	for _, invitation := range invitations {
+	response := make([]adminInvitationDTO, 0, len(invitations.Items))
+	for _, invitation := range invitations.Items {
 		response = append(response, adminInvitation(invitation.Invitation, invitation.Used))
 	}
-	writeJSON(w, http.StatusOK, map[string]any{"invitations": response})
+	writeAdminPage(w, "invitations", response, invitations.Next)
 }
 
 func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request) {
@@ -614,42 +687,40 @@ func (h *Handler) listSessions(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	store, ok := h.store.(interface {
-		ListSessions(ctx context.Context) ([]sqlite.Session, error)
-	})
+	page, ok := readAdminPage(w, r, "sessions")
 	if !ok {
-		writeError(w, http.StatusInternalServerError, "service unavailable")
 		return
 	}
-	sessions, err := store.ListSessions(r.Context())
+	sessions, err := h.store.ListAdminSessions(r.Context(), page, sqlite.SessionActivity{Now: time.Now(), Idle: h.cfg.SessionIdle})
 	if err != nil {
-		writeError(w, http.StatusInternalServerError, "cannot list sessions")
+		writeAuthUnavailable(w, r, "list active sessions", err)
 		return
 	}
-	users, err := h.store.ListUsers(r.Context())
-	if err != nil {
-		writeError(w, http.StatusInternalServerError, "cannot list session owners")
-		return
+	response := make([]adminSessionDTO, 0, len(sessions.Items))
+	for _, session := range sessions.Items {
+		response = append(response, adminSession(session.Session, session.Username, session.Session.ID == current.ID))
 	}
-	names := make(map[string]string, len(users))
-	for _, user := range users {
-		names[user.ID] = user.Username
-	}
-	response := make([]adminSessionDTO, 0, len(sessions))
-	for _, session := range sessions {
-		response = append(response, adminSession(session, names[session.UserID], session.ID == current.ID))
-	}
-	writeJSON(w, http.StatusOK, map[string]any{"sessions": response})
+	writeAdminPage(w, "sessions", response, sessions.Next)
 }
 
-func (h *Handler) requireUser(w http.ResponseWriter, r *http.Request) (sqlite.User, bool) {
-	user, _, err := h.auth.ValidateSession(r.Context(), cookieValue(r, "session"))
+func (h *Handler) requireUserSession(w http.ResponseWriter, r *http.Request) (sqlite.User, sqlite.Session, bool) {
+	user, session, err := h.requestSession(r)
 	if err != nil {
-		writeError(w, http.StatusUnauthorized, "sign in required")
-		var emptyUser sqlite.User
-		return emptyUser, false
+		if errors.Is(err, service.ErrInfrastructure) {
+			writeAuthUnavailable(w, r, "validate session", err)
+		} else {
+			writeError(w, http.StatusUnauthorized, "sign in required")
+		}
+		return user, session, false
 	}
-	return user, true
+	return user, session, true
+}
+
+func (h *Handler) requestSession(r *http.Request) (sqlite.User, sqlite.Session, error) {
+	if user, session, ok := service.VerifiedSessionFromContext(r.Context()); ok {
+		return user, session, nil
+	}
+	return h.auth.ValidateSession(r.Context(), cookieValue(r, "session"))
 }
 
 func (h *Handler) requireAdmin(w http.ResponseWriter, r *http.Request) (sqlite.User, bool) {
@@ -658,9 +729,8 @@ func (h *Handler) requireAdmin(w http.ResponseWriter, r *http.Request) (sqlite.U
 }
 
 func (h *Handler) requireAdminSession(w http.ResponseWriter, r *http.Request) (sqlite.User, sqlite.Session, bool) {
-	user, session, err := h.auth.ValidateSession(r.Context(), cookieValue(r, "session"))
-	if err != nil {
-		writeError(w, http.StatusUnauthorized, "sign in required")
+	user, session, ok := h.requireUserSession(w, r)
+	if !ok {
 		return user, session, false
 	}
 	if user.Role != "admin" {
@@ -669,6 +739,10 @@ func (h *Handler) requireAdminSession(w http.ResponseWriter, r *http.Request) (s
 	}
 	if !user.TOTPEnabled {
 		writeError(w, http.StatusForbidden, "administrator two-factor setup required")
+		return user, session, false
+	}
+	if !session.MFAVerified {
+		writeErrorCode(w, http.StatusForbidden, "mfa_reauthentication_required", "Sign in again using two-factor authentication")
 		return user, session, false
 	}
 	return user, session, true
@@ -683,14 +757,6 @@ func (h *Handler) setSession(w http.ResponseWriter, session service.SessionResul
 func (h *Handler) setCSRFToken(w http.ResponseWriter, token string) {
 	csrfCookie := http.Cookie{Name: "csrf", Value: token, Quoted: false, Path: "/", Domain: "", Expires: time.Time{}, RawExpires: "", MaxAge: int(h.cfg.SessionAbsolute.Seconds()), Secure: h.cfg.CookieSecure, HttpOnly: false, SameSite: http.SameSiteStrictMode, Partitioned: false, Raw: "", Unparsed: nil}
 	http.SetCookie(w, &csrfCookie)
-}
-
-func randomCSRFToken() (string, error) {
-	token := make([]byte, 32)
-	if _, err := rand.Read(token); err != nil {
-		return "", err
-	}
-	return encoding.EncodeRawURL(token), nil
 }
 
 func (h *Handler) clearCookies(w http.ResponseWriter) {
@@ -736,6 +802,20 @@ func writeJSON(w http.ResponseWriter, status int, value any) {
 	if err := json.NewEncoder(w).Encode(value); err != nil {
 		return
 	}
+}
+
+func writeAuthUnavailable(w http.ResponseWriter, r *http.Request, action string, err error) {
+	logAuthFailure(w, r, action, err)
+	writeError(w, http.StatusServiceUnavailable, "service unavailable")
+}
+
+func logAuthFailure(w http.ResponseWriter, r *http.Request, action string, err error) {
+	id := w.Header().Get("X-Request-ID")
+	if id == "" {
+		id = uuid.NewString()
+		w.Header().Set("X-Request-ID", id)
+	}
+	slog.ErrorContext(r.Context(), "authentication request failed", "operation", action, "request_id", id, "error", err)
 }
 
 func writeError(w http.ResponseWriter, status int, message string) {

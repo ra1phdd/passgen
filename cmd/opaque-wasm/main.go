@@ -59,12 +59,12 @@ func registrationFinish(_ js.Value, args []js.Value) any {
 	if !ok {
 		return failure("registration transaction expired")
 	}
+	defer client.ClearState()
 	response, err := client.Deserialize.RegistrationResponse(decode(args[1].String()))
 	if err != nil {
 		return failure(err.Error())
 	}
 	record, exportKey, err := client.RegistrationFinalize(response, []byte(args[2].String()), []byte(serverIdentity))
-	client.ClearState()
 	if err != nil {
 		return failure(err.Error())
 	}
@@ -98,12 +98,12 @@ func loginFinish(_ js.Value, args []js.Value) any {
 	if !ok {
 		return failure("login transaction expired")
 	}
+	defer client.ClearState()
 	response, err := client.Deserialize.KE2(decode(args[1].String()))
 	if err != nil {
 		return failure(err.Error())
 	}
 	ke3, sessionKey, exportKey, err := client.GenerateKE3(response, []byte(args[2].String()), []byte(serverIdentity))
-	client.ClearState()
 	if err != nil {
 		return failure(err.Error())
 	}

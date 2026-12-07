@@ -12,9 +12,9 @@ var errMissingServerMaterial = errors.New("opaque server material is missing")
 
 // Server wraps the OPAQUE server with transport-neutral byte methods.
 type Server struct {
-	conf     *opaquev1.Configuration
-	server   *opaquev1.Server
-	identity []byte
+	server     *opaquev1.Server
+	identity   []byte
+	fakeRecord []byte
 }
 
 // LoginState holds server verification state for one in-flight OPAQUE exchange.
@@ -56,7 +56,11 @@ func New(materialHex string) (*Server, error) {
 	if err := server.SetKeyMaterial(material); err != nil {
 		return nil, fmt.Errorf("set opaque server material: %w", err)
 	}
-	return &Server{conf: conf, server: server, identity: append([]byte(nil), material.Identity...)}, nil
+	fake, err := conf.GetFakeRecord(nil)
+	if err != nil {
+		return nil, fmt.Errorf("prepare unavailable OPAQUE record: %w", err)
+	}
+	return &Server{server: server, identity: append([]byte(nil), material.Identity...), fakeRecord: fake.Serialize()}, nil
 }
 
 // Identity returns the server identity bound into OPAQUE transcripts.
@@ -97,6 +101,13 @@ func (s *Server) LoginStart(ke1Bytes, recordBytes, credentialID, clientIdentity 
 		return nil, nil, fmt.Errorf("create ke2: %w", err)
 	}
 	return ke2.Serialize(), &LoginState{output: output}, nil
+}
+
+// UnavailableLoginStart constructs an ordinary exchange for a missing or inactive account.
+// The caller must not associate its state with an account that can sign in.
+func (s *Server) UnavailableLoginStart(ke1Bytes, credentialID, clientIdentity []byte) ([]byte, *LoginState, error) {
+	// Reuse the same deserialization and crypto path as an ordinary login.
+	return s.LoginStart(ke1Bytes, s.fakeRecord, credentialID, clientIdentity)
 }
 
 // LoginFinish validates a client KE3 and authenticates the exchange.

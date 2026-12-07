@@ -1,5 +1,5 @@
-import { useEffect, useState, useRef, useCallback } from 'react'
-import { authAPI, setUnauthorizedHandler, clearUnauthorizedHandler, getCookieValue } from '../../../core/api'
+import { useEffect, useLayoutEffect, useState, useRef, useCallback } from 'react'
+import { authAPI, setUnauthorizedHandler, clearUnauthorizedHandler, getCookieValue, type SessionDeadline, type TotpConfirmation } from '../../../core/api'
 import { openVaultEnvelope, createVaultEnvelope, clearSensitiveData } from '../../../core/crypto'
 import {
   clearPersistedUnlock,
@@ -10,6 +10,7 @@ import {
 import { useOpaque } from './useOpaque'
 import { newMasterPasswordError } from './passwordStrength'
 import { humanizeError } from '../../../utils/errors'
+import { clearPendingVaultCreate } from '../../vault/hooks/pendingVaultCreate'
 
 const bytesToB64 = (value: ArrayBuffer | Uint8Array) =>
   btoa(String.fromCharCode(...new Uint8Array(value)))
@@ -33,6 +34,30 @@ export interface User {
 
 type AuthMode = 'login' | 'register' | 'setup'
 type LogoutResult = 'signed-out' | 'local-only' | 'failed' | 'ignored'
+type VaultKeys = Awaited<ReturnType<typeof openVaultEnvelope>>
+
+const MAX_TIMER_MS = 2_147_483_647
+const SESSION_CHECK_INTERVAL_MS = 60_000
+const SESSION_CHECK_MIN_GAP_MS = 5_000
+const readClock = () => ({ wall: Date.now(), monotonic: performance.now() })
+
+type VaultLifetime = { id: string; clock: ReturnType<typeof readClock>; absolute: number; serverIdle: number; localIdle: number; idle: number }
+
+function elapsed(clock: VaultLifetime['clock']) {
+  return Math.max(Date.now() - clock.wall, performance.now() - clock.monotonic, 0)
+}
+
+function sessionLifetime(session: SessionDeadline | undefined, clock: VaultLifetime['clock']): VaultLifetime | null {
+  if (!session?.id || typeof session.id !== 'string' ||
+      ![session.server_time_ms, session.expires_at_ms, session.idle_expires_at_ms, session.idle_timeout_ms].every(Number.isSafeInteger) ||
+      session.idle_timeout_ms <= 0) return null
+  const { id, server_time_ms, expires_at_ms, idle_expires_at_ms, idle_timeout_ms: idle } = session
+  return { id, clock, absolute: expires_at_ms - server_time_ms, serverIdle: idle_expires_at_ms - server_time_ms, localIdle: idle, idle }
+}
+
+function timeRemaining(lifetime: VaultLifetime) {
+  return Math.min(lifetime.absolute, lifetime.serverIdle, lifetime.localIdle) - elapsed(lifetime.clock)
+}
 
 function initialMode(): AuthMode {
   const route = window.history.state?.passgenRoute
@@ -41,14 +66,17 @@ function initialMode(): AuthMode {
 
 export function useAuthFlow() {
   const { ready: opaqueReady, opaque, error: opaqueError, retry: retryOpaque } = useOpaque()
-  const submissionInFlight = useRef(false)
-  const sessionGeneration = useRef(0)
+  const submissionInFlight = useRef<object | null>(null)
+  const sessionGenerationRef = useRef(0)
+  const [generationAtRender, setSessionGeneration] = useState(0)
+  const serverSessionGeneration = useRef(0)
   // Async work must still belong to this session when its result is applied.
-  const generationAtRender = sessionGeneration.current
-  const isSessionCurrent = () => generationAtRender === sessionGeneration.current
+  const serverSessionAtRender = serverSessionGeneration.current
+  const isSessionCurrent = useCallback(() => generationAtRender === sessionGenerationRef.current, [generationAtRender])
 
   const [user, setUser] = useState<User | null>(null)
   const [csrf, setCsrf] = useState('')
+  const [mfaVerified, setMfaVerified] = useState(false)
   const [mode, setCurrentMode] = useState<AuthMode>(initialMode)
   const [startup, setStartup] = useState<'loading' | 'ready' | 'error'>('loading')
   const [startupAttempt, setStartupAttempt] = useState(0)
@@ -63,97 +91,185 @@ export function useAuthFlow() {
   const [challenge, setChallenge] = useState('')
   const [challengeCsrf, setChallengeCsrf] = useState('')
 
-  const [exportKey, setExportKey] = useState('')
   const [pendingExportKey, setPendingExportKey] = useState('')
-  const [pendingEnvelope, setPendingEnvelope] = useState('')
-  const [vaultKey, setVaultKey] = useState<Uint8Array | null>(null)
-  const [passwordKey, setPasswordKey] = useState<Uint8Array | null>(null)
-  const [vaultLocked, setVaultLocked] = useState(false)
+  const [vaultKeys, setVaultKeys] = useState<VaultKeys | null>(null)
+  const vaultKeysRef = useRef<VaultKeys | null>(null)
+  const [lifetime, setLifetime] = useState<VaultLifetime | null>(null)
+  const vaultKey = vaultKeys?.vaultKey ?? null
 
-  // Use refs to store current values without triggering re-renders
-  const vaultKeyRef = useRef(vaultKey)
-  const passwordKeyRef = useRef(passwordKey)
-  const exportKeyRef = useRef(exportKey)
-  const pendingExportKeyRef = useRef(pendingExportKey)
+  const openLocalVault = (keys: VaultKeys, session: SessionDeadline, clock: VaultLifetime['clock']) => {
+    const nextLifetime = sessionLifetime(session, clock)
+    if (!nextLifetime || timeRemaining(nextLifetime) <= 0) {
+      clearVaultKeys(keys)
+      setError('Не удалось подтвердить срок действия сеанса. Войдите снова.')
+      return
+    }
+    setLifetime(nextLifetime)
+    vaultKeysRef.current = keys
+    setVaultKeys(keys)
+  }
 
-  // Update refs when values change
-  useEffect(() => {
-    vaultKeyRef.current = vaultKey
-  }, [vaultKey])
-  useEffect(() => {
-    passwordKeyRef.current = passwordKey
-  }, [passwordKey])
-  useEffect(() => {
-    exportKeyRef.current = exportKey
-  }, [exportKey])
-  useEffect(() => {
-    pendingExportKeyRef.current = pendingExportKey
-  }, [pendingExportKey])
-
-  const clearOpaqueState = () => {
-    if (opaque) {
-      try {
-        opaque.clear()
-      } catch (e) {
-        // Ignore errors from clearing
-      }
+  const beginSubmission = () => {
+    const request = {}
+    submissionInFlight.current = request
+    setLoading(true)
+    return () => {
+      if (submissionInFlight.current !== request) return
+      submissionInFlight.current = null
+      setLoading(false)
     }
   }
 
-  // Create clearSession with no dependencies - it reads from refs
-  const clearSession = useCallback(() => {
-    sessionGeneration.current++
+  const lockVault = useCallback(() => {
+    setSessionGeneration(++sessionGenerationRef.current)
+    const keys = vaultKeysRef.current
+    vaultKeysRef.current = null
+    if (keys) clearVaultKeys(keys)
     void clearPersistedUnlock()
-    const currentVaultKey = vaultKeyRef.current
-    const currentPasswordKey = passwordKeyRef.current
-    const currentExportKey = exportKeyRef.current
-    const currentPendingExportKey = pendingExportKeyRef.current
-
-    if (currentVaultKey) clearSensitiveData(currentVaultKey)
-    if (currentPasswordKey && currentPasswordKey !== currentVaultKey) clearSensitiveData(currentPasswordKey)
-    for (const encoded of [currentExportKey, currentPendingExportKey]) {
-      if (encoded) clearSensitiveData(b64ToBytes(encoded))
-    }
-    clearSensitiveSessionState()
-    setUser(null)
-    setVaultLocked(false)
-    setCurrentMode('login')
-    setCsrf('')
-    setExportKey('')
-    setPendingEnvelope('')
+    setVaultKeys(null)
+    setLifetime(null)
     setPendingExportKey('')
-    setVaultKey(null)
-    setPasswordKey(null)
     setMaster('')
-    setUsername('')
-    setInvite('')
     setError('')
     setTotp('')
     setChallenge('')
     setChallengeCsrf('')
   }, [])
 
+  const clearSession = useCallback((preservePendingCreate = false) => {
+    serverSessionGeneration.current++
+    lockVault()
+    if (!preservePendingCreate) clearPendingVaultCreate()
+    submissionInFlight.current = null
+    setLoading(false)
+    clearSensitiveSessionState()
+    setUser(null)
+    setCurrentMode('login')
+    setCsrf('')
+    setMfaVerified(false)
+    setUsername('')
+    setInvite('')
+  }, [lockVault])
+
+  useLayoutEffect(() => {
+    if (!vaultKeys || !lifetime) return
+    let timer: ReturnType<typeof setTimeout>
+    let statusTimer: ReturnType<typeof setTimeout>
+    let request: AbortController | null = null
+    let lastCheck: ReturnType<typeof readClock> | null = null
+    const isCurrent = () => vaultKeysRef.current === vaultKeys && serverSessionGeneration.current === serverSessionAtRender
+    const expired = () => {
+      if (!isCurrent()) return true
+      if (timeRemaining(lifetime) > 0) return false
+      lockVault()
+      return true
+    }
+    const check = () => {
+      clearTimeout(timer)
+      if (!expired()) timer = setTimeout(check, Math.min(MAX_TIMER_MS, Math.ceil(timeRemaining(lifetime))))
+    }
+    const verify = async () => {
+      clearTimeout(statusTimer)
+      check()
+      if (!isCurrent() || document.visibilityState !== 'visible') return
+      statusTimer = setTimeout(() => void verify(), SESSION_CHECK_INTERVAL_MS)
+      if (request || (lastCheck && elapsed(lastCheck) < SESSION_CHECK_MIN_GAP_MS)) return
+      const clock = readClock()
+      lastCheck = clock
+      const controller = new AbortController()
+      request = controller
+      try {
+        const status = await authAPI.sessionStatus(controller.signal)
+        if (controller.signal.aborted || expired()) return
+        const next = sessionLifetime(status, clock)
+        if (!next) return
+        if (next.id !== lifetime.id) {
+          clearSession()
+          return
+        }
+        const age = elapsed(lifetime.clock)
+        const latency = elapsed(clock)
+        // A read can confirm genuine server activity, but never move absolute or local idle expiry out.
+        lifetime.absolute = Math.min(lifetime.absolute, age + next.absolute - latency)
+        lifetime.serverIdle = age + next.serverIdle - latency
+        lifetime.idle = next.idle
+        check()
+      } catch (failure) {
+        if (controller.signal.aborted || expired()) return
+        if (failure instanceof Error && 'status' in failure && failure.status === 401) clearSession()
+        // Offline, throttling or service failure cannot renew any existing deadline.
+      } finally {
+        if (request === controller) request = null
+      }
+    }
+    const onReturn = () => { void verify() }
+    const onVisibilityChange = () => {
+      if (document.visibilityState === 'visible') onReturn()
+      else {
+        clearTimeout(statusTimer)
+        request?.abort()
+        request = null
+        check()
+      }
+    }
+    const onActivity = (event: Event) => {
+      if (expired()) {
+        // The timer may have been throttled. Do not deliver a late click/key to the old vault.
+        event.preventDefault()
+        event.stopImmediatePropagation()
+      } else if (event.isTrusted && document.visibilityState === 'visible') {
+        lifetime.localIdle = elapsed(lifetime.clock) + lifetime.idle
+      }
+    }
+    const activityEvents = ['pointerdown', 'keydown', 'click']
+    activityEvents.forEach((type) => window.addEventListener(type, onActivity, true))
+    window.addEventListener('focus', onReturn)
+    window.addEventListener('pageshow', onReturn)
+    window.addEventListener('online', onReturn)
+    document.addEventListener('visibilitychange', onVisibilityChange)
+    check()
+    if (document.visibilityState === 'visible' && isCurrent()) {
+      statusTimer = setTimeout(onReturn, SESSION_CHECK_INTERVAL_MS)
+    }
+    return () => {
+      clearTimeout(timer)
+      clearTimeout(statusTimer)
+      request?.abort()
+      activityEvents.forEach((type) => window.removeEventListener(type, onActivity, true))
+      window.removeEventListener('focus', onReturn)
+      window.removeEventListener('pageshow', onReturn)
+      window.removeEventListener('online', onReturn)
+      document.removeEventListener('visibilitychange', onVisibilityChange)
+    }
+  }, [vaultKeys, lifetime, serverSessionAtRender, lockVault, clearSession])
+
   const clearSessionAcrossTabs = useCallback(() => {
     notifySessionCleared()
     clearSession()
   }, [clearSession])
 
+  const finishSelfRevocation = () => {
+    if (serverSessionAtRender !== serverSessionGeneration.current) return false
+    clearSessionAcrossTabs()
+    return true
+  }
+
   useEffect(() => {
-    setUnauthorizedHandler(clearSessionAcrossTabs)
+    setUnauthorizedHandler(clearSessionAcrossTabs, () => serverSessionGeneration.current)
     return () => {
       clearUnauthorizedHandler()
     }
   }, [clearSessionAcrossTabs])
 
   useEffect(() => {
-    const cleanup = () => clearSession()
-    window.addEventListener('pagehide', cleanup)
+    const handlePageHide = () => clearSession(true)
+    window.addEventListener('pagehide', handlePageHide)
     const handleStorage = (event: StorageEvent) => {
-      if (isSessionClearEvent(event)) cleanup()
+      if (isSessionClearEvent(event)) clearSession()
     }
     window.addEventListener('storage', handleStorage)
     return () => {
-      window.removeEventListener('pagehide', cleanup)
+      window.removeEventListener('pagehide', handlePageHide)
       window.removeEventListener('storage', handleStorage)
     }
   }, [clearSession])
@@ -164,34 +280,37 @@ export function useAuthFlow() {
   }
 
   useEffect(() => {
+    if (startup !== 'loading') return
     let active = true
+    const isStartupCurrent = () => active && isSessionCurrent()
     const check = async () => {
       try {
         const session = await authAPI.me({ notifyUnauthorized: false }).catch((failure: unknown) => {
           if (failure instanceof Error && 'status' in failure && failure.status === 401) return null
           throw failure
         })
-        if (!active) return
+        if (!isStartupCurrent()) return
         if (session) {
           setUser(session.user)
+          setMfaVerified(session.mfa_verified === true)
           setUsername(session.user.username)
           setCurrentMode('login')
           setCsrf(getCookieValue('csrf'))
-          setVaultLocked(true)
         } else {
+          clearPendingVaultCreate()
           const data = await authAPI.setupStatus()
-          if (!active) return
+          if (!isStartupCurrent()) return
           setSetupRequired(data.setup_required)
           setCurrentMode(data.setup_required ? 'setup' : initialMode())
         }
         setStartup('ready')
       } catch {
-        if (active) setStartup('error')
+        if (isStartupCurrent()) setStartup('error')
       }
     }
     void check()
     return () => { active = false }
-  }, [startupAttempt])
+  }, [startupAttempt, isSessionCurrent, startup])
 
   const setMode = useCallback((next: AuthMode) => {
     if (submissionInFlight.current || setupRequired || next === mode) return
@@ -200,6 +319,13 @@ export function useAuthFlow() {
     setInvite('')
     setError('')
   }, [mode, setupRequired])
+
+  const finishRegistration = () => {
+    setSetupRequired(false)
+    setCurrentMode('login')
+    setMaster('')
+    setInvite('')
+  }
 
   const submitLogin = async (event: React.FormEvent) => {
     event.preventDefault()
@@ -212,8 +338,9 @@ export function useAuthFlow() {
       return
     }
 
-    submissionInFlight.current = true
-    setLoading(true)
+    const finishSubmission = beginSubmission()
+    let localOpaqueID: string | undefined
+    let setupRequestSent = false
     try {
       if (!opaque) {
         throw new Error('Криптографический модуль ещё загружается')
@@ -223,17 +350,20 @@ export function useAuthFlow() {
         const setup = mode === 'setup'
         const started = opaque.registrationStart(master)
         if (!started.ok) throw new Error(started.error)
+        localOpaqueID = started.value!.id
 
+        setupRequestSent = setup
         const start = await authAPI.registerStart({
           token: invite,
           username,
           message: started.value!.message,
           setup,
         })
+        setupRequestSent = false
         if (!isSessionCurrent()) return
 
         const finished = opaque.registrationFinish(
-          started.value!.id,
+          localOpaqueID,
           start.message,
           username.toLowerCase().trim()
         )
@@ -243,6 +373,8 @@ export function useAuthFlow() {
         const envelope = await createVaultEnvelope(b64ToBytes(finished.value!.exportKey), vaultKeyBytes)
         if (!isSessionCurrent()) return
 
+        setupRequestSent = setup
+        const clock = readClock()
         const response = await authAPI.registerFinish({
           token: invite,
           transaction: start.transaction,
@@ -252,20 +384,17 @@ export function useAuthFlow() {
         })
         if (!isSessionCurrent()) return
 
+        serverSessionGeneration.current++
         const keys = await openVaultEnvelope(b64ToBytes(finished.value!.exportKey), envelope)
         if (!isSessionCurrent()) {
           clearVaultKeys(keys)
           return
         }
-        if (setup) setSetupRequired(false)
-        setExportKey(finished.value!.exportKey)
-        setVaultKey(keys.vaultKey)
-        setPasswordKey(keys.passwordKey)
+        finishRegistration()
+        openLocalVault(keys, response.session, clock)
         setUser(response.user)
         setCsrf(response.csrf_token)
-        setVaultLocked(false)
-
-        setMaster('')
+        setMfaVerified(response.mfa_verified === true)
         return
       }
 
@@ -273,6 +402,7 @@ export function useAuthFlow() {
       if (!started.ok) {
         throw new Error(started.error)
       }
+      localOpaqueID = started.value!.id
 
       const start = await authAPI.loginStart({
         username,
@@ -280,11 +410,12 @@ export function useAuthFlow() {
       })
       if (!isSessionCurrent()) return
 
-      const finished = opaque.loginFinish(started.value!.id, start.message, username.toLowerCase().trim())
+      const finished = opaque.loginFinish(localOpaqueID, start.message, username.toLowerCase().trim())
       if (!finished.ok) {
         throw new Error(finished.error)
       }
 
+      const clock = readClock()
       const response = await authAPI.loginFinish({
         transaction: start.transaction,
         message: finished.value!.message,
@@ -299,6 +430,7 @@ export function useAuthFlow() {
         setMaster('')
         return
       }
+      serverSessionGeneration.current++
       if (!response.envelope) throw new Error('Не удалось открыть хранилище: сервер не вернул данные для разблокировки.')
       const localExportKey = finished.value!.exportKey
       const keys = await openVaultEnvelope(b64ToBytes(localExportKey), response.envelope)
@@ -306,93 +438,111 @@ export function useAuthFlow() {
         clearVaultKeys(keys)
         return
       }
-      setExportKey(localExportKey)
-      setVaultKey(keys.vaultKey)
-      setPasswordKey(keys.passwordKey)
+      openLocalVault(keys, response.session, clock)
 
       setUser(response.user)
       setCsrf(response.csrf_token)
-      setVaultLocked(false)
+      setMfaVerified(response.mfa_verified === true)
       setMaster('')
     } catch (e) {
       if (!isSessionCurrent()) return
-      const registrationDenied = mode !== 'login' && e instanceof Error && /^cannot (start|complete) registration$/.test(e.message)
-      setError(registrationDenied
-        ? mode === 'setup'
-          ? 'Не удалось создать администратора. Проверьте имя и актуальный токен настройки в журнале сервера.'
-          : 'Не удалось создать аккаунт. Проверьте имя и приглашение; если код истёк или уже использован, запросите новый у администратора.'
-        : humanizeError(e))
+      if (mode !== 'login' && e instanceof Error && 'code' in e && e.code === 'account_created_sign_in') {
+        finishRegistration()
+        setError('Аккаунт создан. Войдите, чтобы продолжить.')
+        return
+      }
+      const registrationDenied = e instanceof Error && /^cannot (start|complete) registration$/.test(e.message)
+      let message = humanizeError(e)
+      if (setupRequestSent) {
+        // A concurrent setup or a lost response can leave the setup form stale.
+        setMaster('')
+        setInvite('')
+        try {
+          const status = await authAPI.setupStatus()
+          if (!isSessionCurrent()) return
+          if (!status.setup_required) {
+            finishRegistration()
+            setError('Первичная настройка уже завершена. Войдите в существующий аккаунт.')
+            return
+          }
+        } catch {
+          if (isSessionCurrent()) setStartup('error')
+          return
+        }
+        if (registrationDenied) {
+          message = 'Не удалось создать администратора. Проверьте имя и актуальный токен настройки в журнале сервера. Если токен истёк, обратитесь к оператору сервера.'
+        }
+      } else if (mode === 'register' && registrationDenied) {
+        message = 'Не удалось создать аккаунт. Проверьте имя и приглашение; если код истёк или уже использован, запросите новый у администратора.'
+      }
+      setError(message)
     } finally {
-      clearOpaqueState()
-      submissionInFlight.current = false
-      setLoading(false)
+      if (localOpaqueID !== undefined) {
+        try {
+          opaque?.clear(localOpaqueID)
+        } catch {
+          // A cleanup failure must not mask the authentication outcome.
+        }
+      }
+      finishSubmission()
     }
   }
 
   const discardChallenge = useCallback(() => {
-    // Login replaces the CSRF cookie with a challenge value. If we return to an
-    // already locked session, restore its CSRF so Logout still works.
-    if (user && csrf && challengeCsrf && getCookieValue('csrf') === challengeCsrf) {
-      const secure = window.location.protocol === 'https:' ? '; Secure' : ''
-      document.cookie = `csrf=${encodeURIComponent(csrf)}; Path=/; SameSite=Strict${secure}`
-    }
     setChallenge('')
     setChallengeCsrf('')
     setPendingExportKey('')
     setTotp('')
-  }, [challengeCsrf, csrf, user])
+  }, [])
 
   const submitTotp = async (event: React.FormEvent) => {
     event.preventDefault()
     if (submissionInFlight.current || !challenge || !/^(?:[0-9]{6}|[A-Za-z0-9_-]{43})$/.test(totp)) return
 
-    submissionInFlight.current = true
+    const finishSubmission = beginSubmission()
     setError('')
-    setLoading(true)
 
     try {
+      const clock = readClock()
       const response = await authAPI.totpVerify({ challenge, code: totp }, challengeCsrf)
       if (!isSessionCurrent()) return
 
+      serverSessionGeneration.current++
       if (!response.envelope || !pendingExportKey) throw new Error('Не удалось открыть хранилище: отсутствуют данные для разблокировки.')
       const keys = await openVaultEnvelope(b64ToBytes(pendingExportKey), response.envelope)
       if (!isSessionCurrent()) {
         clearVaultKeys(keys)
         return
       }
-      setExportKey(pendingExportKey)
-      setVaultKey(keys.vaultKey)
-      setPasswordKey(keys.passwordKey)
+      openLocalVault(keys, response.session, clock)
 
       setUser(response.user)
       setCsrf(response.csrf_token)
+      setMfaVerified(response.mfa_verified === true)
       setPendingExportKey('')
       setChallenge('')
       setChallengeCsrf('')
       setTotp('')
       setMaster('')
-      setVaultLocked(false)
     } catch (e) {
       if (!isSessionCurrent()) return
       discardChallenge()
       setError(`${humanizeError(e)} Чтобы повторить проверку, снова введите мастер-пароль.`)
     } finally {
-      clearOpaqueState()
-      submissionInFlight.current = false
-      setLoading(false)
+      finishSubmission()
     }
   }
 
   const logout = async (): Promise<LogoutResult> => {
     if (submissionInFlight.current) return 'ignored'
-    submissionInFlight.current = true
-    setLoading(true)
+    const finishSubmission = beginSubmission()
     setError('')
     try {
       await authAPI.logout(csrf)
-      clearSessionAcrossTabs()
+      if (!finishSelfRevocation()) return 'ignored'
       return 'signed-out'
     } catch (failure) {
+      if (serverSessionAtRender !== serverSessionGeneration.current) return 'ignored'
       if (failure instanceof Error && 'status' in failure && (failure.status === 401 || failure.status === 403)) {
         // A 401 already triggers the unauthorized handler; a 403 can come from
         // the CSRF middleware before an expired session reaches the logout handler.
@@ -403,14 +553,27 @@ export function useAuthFlow() {
       setError(`Не удалось завершить сеанс. ${humanizeError(failure)}`)
       return 'failed'
     } finally {
-      submissionInFlight.current = false
-      setLoading(false)
+      finishSubmission()
     }
   }
 
-  const markTotpEnabled = useCallback(() => {
-    setUser((current) => current ? { ...current, totp_enabled: true } : current)
-  }, [])
+  const markTotpEnabled = (response: TotpConfirmation) => {
+    if (!user || !isSessionCurrent()) return
+    serverSessionGeneration.current++
+    setUser({ ...user, totp_enabled: true })
+    setCsrf(response.csrf_token)
+    setMfaVerified(response.mfa_verified)
+    if (vaultKeysRef.current) {
+      const replacement = sessionLifetime(response.session, response.requestStartedAt ?? readClock())
+      if (!replacement || !lifetime || timeRemaining(replacement) <= 0 || timeRemaining(lifetime) <= 0) {
+        lockVault()
+        return
+      }
+      const localRemaining = lifetime.localIdle - elapsed(lifetime.clock)
+      replacement.localIdle = Math.min(replacement.localIdle, elapsed(replacement.clock) + localRemaining)
+      setLifetime(replacement)
+    }
+  }
 
   const cancelChallenge = useCallback(() => {
     if (submissionInFlight.current) return
@@ -421,6 +584,7 @@ export function useAuthFlow() {
   return {
     user,
     csrf,
+    mfaVerified,
     mode,
     setMode,
     setupRequired,
@@ -439,21 +603,23 @@ export function useAuthFlow() {
     setTotp,
     challenge,
     vaultKey,
-    passwordKey,
-    vaultLocked,
+    passwordKey: vaultKeys?.passwordKey ?? null,
+    vaultLocked: Boolean(user && !vaultKey),
     opaqueReady,
     opaqueError,
     retryOpaque,
     submitLogin,
     submitTotp,
     logout,
+    finishSelfRevocation,
+    sessionGeneration: generationAtRender,
     isSessionCurrent,
     markTotpEnabled,
     cancelChallenge,
   }
 }
 
-function clearVaultKeys({ vaultKey, passwordKey }: Awaited<ReturnType<typeof openVaultEnvelope>>) {
+function clearVaultKeys({ vaultKey, passwordKey }: VaultKeys) {
   clearSensitiveData(vaultKey)
   if (passwordKey !== vaultKey) clearSensitiveData(passwordKey)
 }

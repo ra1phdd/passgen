@@ -1,7 +1,7 @@
 import { useState, useCallback } from 'react'
 import type { Toast, ToastType } from '../components/Toast'
 
-export function useToast() {
+export function useToast(isScopeCurrent?: () => boolean) {
   const [toasts, setToasts] = useState<Toast[]>([])
 
   const showToast = useCallback(
@@ -10,6 +10,7 @@ export function useToast() {
       action?: { label: string; onClick: () => void }
       duration?: number
     }) => {
+      if (isScopeCurrent && !isScopeCurrent()) return ''
       const id = `toast-${Date.now()}-${Math.random().toString(36).slice(2, 9)}`
       const toast: Toast = {
         id,
@@ -23,7 +24,7 @@ export function useToast() {
       setToasts((prev) => [...prev, toast])
       return id
     },
-    []
+    [isScopeCurrent]
   )
 
   const closeToast = useCallback((id: string) => {

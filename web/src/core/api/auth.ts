@@ -13,8 +13,18 @@ export interface RegisterStartResponse {
   transaction: string
 }
 
+export interface SessionDeadline {
+  id: string
+  server_time_ms: number
+  expires_at_ms: number
+  idle_expires_at_ms: number
+  idle_timeout_ms: number
+}
+
 export interface RegisterFinishResponse {
+  session: SessionDeadline
   user: User
+  mfa_verified: boolean
   csrf_token: string
 }
 
@@ -23,18 +33,19 @@ export interface LoginStartResponse {
   transaction: string
 }
 
-export interface LoginFinishResponse {
-  user: User
+export type LoginFinishResponse = TotpVerifyResponse | {
+  requires_totp: true
+  challenge: string
   csrf_token: string
-  requires_totp?: boolean
-  challenge?: string
-  envelope?: string
 }
 
 export interface TotpVerifyResponse {
+  session: SessionDeadline
+  requires_totp?: false
   user: User
+  mfa_verified: boolean
   csrf_token: string
-  envelope?: string
+  envelope: string
 }
 
 export interface SetupStatusResponse {
@@ -42,8 +53,12 @@ export interface SetupStatusResponse {
 }
 
 export const authAPI = {
-  async me(options?: { notifyUnauthorized?: boolean }): Promise<{ user: User }> {
+  async me(options?: { notifyUnauthorized?: boolean }): Promise<{ user: User; mfa_verified: boolean }> {
     return api('/api/me', {}, options)
+  },
+
+  async sessionStatus(signal: AbortSignal): Promise<SessionDeadline> {
+    return api('/api/auth/session', { cache: 'no-store', signal }, { notifyUnauthorized: false })
   },
 
   async setupStatus(): Promise<SetupStatusResponse> {

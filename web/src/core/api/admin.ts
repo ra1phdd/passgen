@@ -21,14 +21,17 @@ export interface Session {
 
 export interface UsersResponse {
   users: User[]
+  next_cursor?: string
 }
 
 export interface InvitationsResponse {
   invitations: Invitation[]
+  next_cursor?: string
 }
 
 export interface SessionsResponse {
   sessions: Session[]
+  next_cursor?: string
 }
 
 export interface CreateInvitationResponse {
@@ -37,17 +40,22 @@ export interface CreateInvitationResponse {
   token: string
 }
 
+function adminListPath(resource: 'users' | 'invitations' | 'sessions', cursor?: string) {
+  const path = `/api/admin/${resource}`
+  return cursor ? `${path}?${new URLSearchParams({ cursor })}` : path
+}
+
 export const adminAPI = {
-  async getUsers(): Promise<UsersResponse> {
-    return api('/api/admin/users')
+  async getUsers(cursor?: string): Promise<UsersResponse> {
+    return api(adminListPath('users', cursor))
   },
 
-  async getInvitations(): Promise<InvitationsResponse> {
-    return api('/api/admin/invitations')
+  async getInvitations(cursor?: string): Promise<InvitationsResponse> {
+    return api(adminListPath('invitations', cursor))
   },
 
-  async getSessions(): Promise<SessionsResponse> {
-    return api('/api/admin/sessions')
+  async getSessions(cursor?: string): Promise<SessionsResponse> {
+    return api(adminListPath('sessions', cursor))
   },
 
   async createInvitation(csrfToken: string): Promise<CreateInvitationResponse> {

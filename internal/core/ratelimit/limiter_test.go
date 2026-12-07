@@ -13,7 +13,7 @@ import (
 
 func TestLimiter_Allow(t *testing.T) {
 	t.Parallel()
-	limiter := New(rate.Limit(2), 2)
+	limiter := New(t.Context(), rate.Limit(2), 2)
 
 	if !limiter.Allow("test-ip") {
 		t.Error("first request should be allowed")
@@ -32,7 +32,7 @@ func TestLimiter_Allow(t *testing.T) {
 
 func TestLimiter_Middleware(t *testing.T) {
 	t.Parallel()
-	limiter := New(rate.Limit(1), 1)
+	limiter := New(t.Context(), rate.Limit(1), 1)
 	getIP := func(r *http.Request) string {
 		return r.RemoteAddr
 	}
@@ -73,18 +73,14 @@ func TestLimiter_Cleanup(t *testing.T) {
 	limiter := newWithCleanup(rate.Limit(10), 10, time.Millisecond*50)
 
 	limiter.Allow("test-ip")
-	limiter.mu.RLock()
-	count := len(limiter.limiters)
-	limiter.mu.RUnlock()
-	if count != 1 {
-		t.Error("limiter should be created")
+	last := limiter.last["test-ip"]
+	limiter.expire(last.Add(limiter.cleanup - time.Nanosecond))
+	if len(limiter.limiters) != 1 {
+		t.Fatal("an entry before its deadline was removed")
 	}
 
-	time.Sleep(time.Millisecond * 100)
-	limiter.mu.RLock()
-	count = len(limiter.limiters)
-	limiter.mu.RUnlock()
-	if count != 0 {
-		t.Errorf("expired limiters should be cleaned up, got %d", count)
+	limiter.expire(last.Add(limiter.cleanup))
+	if len(limiter.limiters) != 0 || len(limiter.last) != 0 {
+		t.Error("an expired entry and its last-use timestamp should both be removed")
 	}
 }

@@ -22,10 +22,10 @@ func TestRepositoryStoresOpaqueVaultItemsPerUser(t *testing.T) {
 		t.Fatalf("CreateUser() second error = %v", err)
 	}
 
-	if err := repo.Put(ctx, "user-a", Item{ID: "item-a", Nonce: []byte("nonce"), Ciphertext: []byte("ciphertext"), Version: 0}); err != nil {
+	if err := repo.Put(ctx, "user-a", Item{ID: "item-a", Nonce: []byte("nonce"), Ciphertext: []byte("ciphertext"), Version: 0, Revision: ""}); err != nil {
 		t.Fatalf("Put() error = %v", err)
 	}
-	if err := repo.Put(ctx, "user-b", Item{ID: "item-b", Nonce: []byte("nonce-b"), Ciphertext: []byte("ciphertext-b"), Version: 0}); err != nil {
+	if err := repo.Put(ctx, "user-b", Item{ID: "item-b", Nonce: []byte("nonce-b"), Ciphertext: []byte("ciphertext-b"), Version: 0, Revision: ""}); err != nil {
 		t.Fatalf("Put() second error = %v", err)
 	}
 
@@ -99,7 +99,7 @@ SELECT 'item-' || i, 'alice', x'00', x'01', datetime('now'), datetime('now') FRO
 	if err := repo.migrate(ctx); err != nil {
 		t.Fatalf("upgrade existing vault: %v", err)
 	}
-	item := Item{ID: "new-item", Nonce: []byte("nonce"), Ciphertext: []byte("ciphertext"), Version: 1}
+	item := Item{ID: "new-item", Nonce: []byte("nonce"), Ciphertext: []byte("ciphertext"), Version: 1, Revision: ""}
 	if err := repo.Put(ctx, "alice", item); !errors.Is(err, ErrVaultFull) {
 		t.Fatalf("Put in a full vault: got %v, want ErrVaultFull", err)
 	}
@@ -111,7 +111,11 @@ SELECT 'item-' || i, 'alice', x'00', x'01', datetime('now'), datetime('now') FRO
 	}
 	item.ID = "item-1"
 	if err := repo.Put(ctx, "bob", item); err != nil {
-		t.Fatalf("Put with another owner's ID should remain a no-op: %v", err)
+		t.Fatalf("Put with an ID shared by another owner: %v", err)
+	}
+	bobItems, err := repo.List(ctx, "bob")
+	if err != nil || len(bobItems) != 2 || bobItems[0].ID != item.ID || string(bobItems[0].Ciphertext) != string(item.Ciphertext) {
+		t.Fatalf("second owner's shared ID was not stored: count = %d, err = %v", len(bobItems), err)
 	}
 	items, err := repo.List(ctx, "alice")
 	if err != nil || len(items) != 10000 {

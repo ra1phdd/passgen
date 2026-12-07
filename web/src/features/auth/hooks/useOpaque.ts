@@ -8,7 +8,7 @@ declare global {
       registrationFinish: (id: string, serverMessage: string, context: string) => { ok: boolean; value?: { exportKey: string; record: string }; error?: string }
       loginStart: (password: string) => { ok: boolean; value?: { id: string; message: string }; error?: string }
       loginFinish: (id: string, serverMessage: string, context: string) => { ok: boolean; value?: { message: string; exportKey: string }; error?: string }
-      clear: () => void
+      clear: (id: string) => void
     }
   }
 }
@@ -19,7 +19,8 @@ function loadOpaque() {
   if (window.passgenOpaque) return Promise.resolve(window.passgenOpaque)
   loadingModule ??= (async () => {
     const go = new (window as any).Go()
-    const { instance } = await WebAssembly.instantiateStreaming(fetch(BASE_PATH + '/opaque.wasm'), go.importObject)
+    const wasmURL = document.querySelector<HTMLMetaElement>('meta[name="opaque-wasm"]')?.content || `${BASE_PATH}/opaque.wasm`
+    const { instance } = await WebAssembly.instantiateStreaming(fetch(wasmURL), go.importObject)
     // The Go runtime lives for the page lifetime; it registers the API when it starts.
     void go.run(instance).catch(() => undefined)
     if (!window.passgenOpaque) throw new Error('OPAQUE module did not initialize')

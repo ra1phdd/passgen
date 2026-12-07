@@ -1,35 +1,40 @@
 import { api } from './client'
 
-export interface VaultItem {
-  id: string
+interface EncryptedRecord {
   nonce: string
   ciphertext: string
   version: number
-  domain: string
-  account: string
-  rules: {
-    length: number
-    digits: boolean
-    symbols: boolean
-  }
+}
+
+export interface VaultItem extends EncryptedRecord {
+  id: string
+  revision: string
+}
+
+interface VaultWriteResponse {
+  revision: string
 }
 
 export interface VaultItemsResponse {
   items: VaultItem[]
+  next_cursor?: string
+  unreadable?: number
 }
 
 export const vaultAPI = {
-  async getItems(): Promise<VaultItemsResponse> {
-    return api('/api/vault/items')
+  async getItems(cursor?: string, signal?: AbortSignal): Promise<VaultItemsResponse> {
+    const query = new URLSearchParams({ limit: '64' })
+    if (cursor) query.set('cursor', cursor)
+    return api(`/api/vault/items?${query}`, { signal })
   },
 
   async createItem(
     id: string,
-    item: { nonce: string; ciphertext: string; version: number },
+    item: EncryptedRecord,
     csrfToken: string
-  ): Promise<void> {
-    await api(`/api/vault/items/${id}`, {
-      method: 'PUT',
+  ): Promise<VaultWriteResponse> {
+    return api('/api/vault/items', {
+      method: 'POST',
       headers: { 'X-Csrf-Token': csrfToken },
       body: JSON.stringify({ id, ...item }),
     })
@@ -37,18 +42,18 @@ export const vaultAPI = {
 
   async updateItem(
     id: string,
-    item: { nonce: string; ciphertext: string; version: number },
+    item: EncryptedRecord & { revision: string },
     csrfToken: string
-  ): Promise<void> {
-    await api(`/api/vault/items/${id}`, {
-      method: 'PUT',
+  ): Promise<VaultWriteResponse> {
+    return api(`/api/vault/items/${encodeURIComponent(id)}`, {
+      method: 'PATCH',
       headers: { 'X-Csrf-Token': csrfToken },
-      body: JSON.stringify({ id, ...item }),
+      body: JSON.stringify(item),
     })
   },
 
   async deleteItem(id: string, csrfToken: string): Promise<void> {
-    await api(`/api/vault/items/${id}`, {
+    await api(`/api/vault/items/${encodeURIComponent(id)}`, {
       method: 'DELETE',
       headers: { 'X-Csrf-Token': csrfToken },
     })

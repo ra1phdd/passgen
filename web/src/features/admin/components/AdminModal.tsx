@@ -8,6 +8,7 @@ interface AdminModalProps {
   currentUser: User
   csrfToken: string
   onClose: () => void
+  onCurrentSessionRevoked?: () => void
   onIssuingInvitation?: (pending: boolean) => void
 }
 
@@ -16,7 +17,7 @@ function readAdminTab(): AdminTab {
   return route?.type === 'admin' && (route.tab === 'invitations' || route.tab === 'sessions') ? route.tab : 'users'
 }
 
-export function AdminModal({ currentUser, csrfToken, onClose, onIssuingInvitation }: AdminModalProps) {
+export function AdminModal({ currentUser, csrfToken, onClose, onCurrentSessionRevoked, onIssuingInvitation }: AdminModalProps) {
   const dialogRef = useFocusTrap<HTMLDivElement>()
   const [feedback, setFeedback] = React.useState<{ message: string; error: boolean } | null>(null)
 
@@ -140,9 +141,14 @@ export function AdminModal({ currentUser, csrfToken, onClose, onIssuingInvitatio
         {list.error && <p className="error" role="alert">Не удалось загрузить список. {list.error}</p>}
         {(list.loaded || list.error) && (
           <div className="admin-refresh">
-            <button type="button" className="text-button" onClick={() => void list.load(true)} disabled={list.loading || mutating}>
+            <button type="button" className="text-button" onClick={() => void (list.error ? list.retry() : list.load(true))} disabled={list.loading || mutating}>
               {list.error ? 'Повторить загрузку' : 'Обновить список'}
             </button>
+            {list.nextCursor && !list.error && (
+              <button type="button" className="text-button" onClick={() => void list.loadMore()} disabled={list.loading || mutating}>
+                Загрузить ещё
+              </button>
+            )}
           </div>
         )}
 
@@ -246,7 +252,7 @@ export function AdminModal({ currentUser, csrfToken, onClose, onIssuingInvitatio
                 </span>
                 <button
                   className="text-button danger-text"
-                  onClick={() => void revokeSession(session)}
+                  onClick={() => void revokeSession(session, onCurrentSessionRevoked)}
                   disabled={loading || mutating}
                 >
                   Отозвать

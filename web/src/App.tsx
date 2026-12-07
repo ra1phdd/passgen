@@ -5,6 +5,7 @@ import { VaultScreen } from './features/vault/components/VaultScreen'
 import { TotpSetupModal } from './features/totp/components'
 import { AdminModal } from './features/admin/components'
 import { useTotp } from './features/totp/hooks'
+import type { TotpConfirmation } from './core/api/totp'
 import { ToastProvider, useToastContext } from './shared/context/ToastContext'
 
 type VaultRoute = { type: 'vault' } | { type: 'vault-item'; id: string }
@@ -31,15 +32,16 @@ function AuthStatus({ message, retry, onLogout }: { message: string; retry?: () 
 }
 
 export function App() {
+  const auth = useAuthFlow()
+  const scope = `${auth.sessionGeneration}:${auth.user?.id ?? ''}:${Boolean(auth.vaultKey)}`
   return (
-    <ToastProvider>
-      <AppContent />
+    <ToastProvider key={scope} isScopeCurrent={auth.isSessionCurrent}>
+      <AppContent auth={auth} />
     </ToastProvider>
   )
 }
 
-function AppContent() {
-  const auth = useAuthFlow()
+function AppContent({ auth }: { auth: ReturnType<typeof useAuthFlow> }) {
   const [adminOpen, setAdminOpen] = useState(false)
   const toast = useToastContext()
   const totpTrigger = React.useRef<HTMLElement | null>(null)
@@ -48,7 +50,8 @@ function AppContent() {
   const challengePosition = React.useRef<object | null>(null)
   const issuingInvitation = React.useRef(false)
   const issuingPosition = React.useRef<object | null>(null)
-  const canOpenAdmin = auth.user?.role === 'admin' && auth.user.totp_enabled && Boolean(auth.vaultKey)
+  const requiresAdminMFA = auth.user?.role === 'admin' && auth.user.totp_enabled && !auth.mfaVerified
+  const canOpenAdmin = auth.user?.role === 'admin' && auth.user.totp_enabled && auth.mfaVerified && Boolean(auth.vaultKey)
 
   const setAuthMode = (mode: 'login' | 'register') => {
     if (auth.loading) return
@@ -67,8 +70,8 @@ function AppContent() {
     if (window.history.state?.passgenRoute?.type === 'admin') window.history.back()
   }
 
-  const handleTotpSuccess = () => {
-    auth.markTotpEnabled()
+  const handleTotpSuccess = (response: TotpConfirmation) => {
+    auth.markTotpEnabled(response)
     totpTrigger.current = document.getElementById('vault-title')
     toast.success('Двухфакторная защита включена', {
       message: 'Ваш аккаунт теперь надёжно защищён',
@@ -83,11 +86,15 @@ function AppContent() {
     setupOpen.current = false
     totpTrigger.current = null
     closeTotpSetup()
-    if (window.history.state?.passgenRoute?.type === 'totp-setup') {
+    const route = window.history.state?.passgenRoute
+    if (route?.type === 'totp-setup') {
       writeRoute(auth.vaultKey ? { type: 'vault' } : loginRoute, true)
+    } else if (auth.sessionGeneration > 0 && !auth.vaultKey && route?.type === 'admin') {
+      writeRoute(auth.user ? { type: 'vault' } : loginRoute, true)
     }
     return () => { setupRequest.current = null }
-  }, [auth.user?.id, auth.csrf, auth.vaultKey, closeTotpSetup])
+  // Confirm rotates the cookie/CSRF without changing the owner or vault key.
+  }, [auth.user?.id, auth.vaultKey, auth.sessionGeneration, closeTotpSetup])
 
   const setIssuingInvitation = React.useCallback((pending: boolean) => {
     issuingInvitation.current = pending
@@ -146,6 +153,11 @@ function AppContent() {
         setupOpen.current = false
         totp.closeSetup()
       }
+      if ((route?.type === 'totp-setup' && !setupOpen.current) || (route?.type === 'admin' && !canOpenAdmin)) {
+        setAdminOpen(false)
+        writeRoute(auth.vaultKey ? { type: 'vault' } : loginRoute, true)
+        return
+      }
       setAdminOpen(route?.type === 'admin' && canOpenAdmin)
       if (auth.startup !== 'ready' || auth.vaultKey || auth.mode === 'setup') return
       if (auth.loading) {
@@ -168,6 +180,12 @@ function AppContent() {
       if (auth.vaultKey) toast.error('Не удалось завершить сеанс', { message: 'Повторите попытку.' })
       return
     }
+    setAdminOpen(false)
+    writeRoute(loginRoute, true)
+  }
+
+  const handleSelfRevocation = () => {
+    if (!auth.finishSelfRevocation()) return
     setAdminOpen(false)
     writeRoute(loginRoute, true)
   }
@@ -271,7 +289,7 @@ function AppContent() {
   }
 
   // Vault screen (only render if vaultKey is available)
-  if (!auth.vaultKey) {
+  if (!auth.vaultKey || requiresAdminMFA) {
     return (
       <UnlockVaultScreen
         username={auth.username}
@@ -291,6 +309,7 @@ function AppContent() {
       <VaultScreen
         user={auth.user}
         vaultKey={auth.vaultKey}
+        isSessionCurrent={auth.isSessionCurrent}
         csrfToken={auth.csrf}
         onLogout={handleLogout}
         onStartTOTP={handleTotpSetup}
@@ -315,6 +334,7 @@ function AppContent() {
           currentUser={auth.user}
           csrfToken={auth.csrf}
           onClose={closeAdmin}
+          onCurrentSessionRevoked={handleSelfRevocation}
           onIssuingInvitation={setIssuingInvitation}
         />
       )}

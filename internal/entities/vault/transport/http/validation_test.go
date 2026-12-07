@@ -27,13 +27,14 @@ func (m *mockAuthenticator) ValidateSession(ctx context.Context, token string) (
 		TOTPSecret:    nil,
 		TOTPEnabled:   false,
 	}, sqlite.Session{
-		ID:         "session-1",
-		TokenHash:  nil,
-		CSRFHash:   nil,
-		UserID:     "user-1",
-		CreatedAt:  time.Time{},
-		LastSeenAt: time.Time{},
-		ExpiresAt:  time.Time{},
+		ID:          "session-1",
+		TokenHash:   nil,
+		CSRFHash:    nil,
+		UserID:      "user-1",
+		CreatedAt:   time.Time{},
+		LastSeenAt:  time.Time{},
+		ExpiresAt:   time.Time{},
+		MFAVerified: false,
 	}, nil
 }
 
@@ -42,8 +43,16 @@ type mockRepository struct {
 	putErr error
 }
 
-func (m *mockRepository) List(ctx context.Context, userID string) ([]sqlite.Item, error) {
-	return m.items, nil
+func (m *mockRepository) CreateItem(context.Context, string, sqlite.Item) (string, bool, error) {
+	panic("unexpected create")
+}
+
+func (m *mockRepository) UpdateItem(context.Context, string, sqlite.Item) (string, error) {
+	panic("unexpected update")
+}
+
+func (m *mockRepository) ListPage(context.Context, string, sqlite.VaultPageQuery) (sqlite.VaultPage, error) {
+	return sqlite.VaultPage{Items: m.items, NextCursor: 0, Unreadable: 0}, nil
 }
 
 func (m *mockRepository) Put(ctx context.Context, userID string, item sqlite.Item) error {
@@ -72,8 +81,8 @@ func TestVaultAPIRejectsInvalidBase64(t *testing.T) {
 			name: "valid_base64",
 			payload: `{
 				"id": "item-1",
-				"nonce": "YWJjZGVm",
-				"ciphertext": "MTIzNDU2",
+				"nonce": "AAAAAAAAAAAAAAAA",
+				"ciphertext": "AAAAAAAAAAAAAAAAAAAAAA",
 				"version": 1
 			}`,
 			wantStatusCode: http.StatusNoContent,
@@ -84,7 +93,7 @@ func TestVaultAPIRejectsInvalidBase64(t *testing.T) {
 			payload: `{
 				"id": "item-1",
 				"nonce": "not!!!valid!!!base64",
-				"ciphertext": "MTIzNDU2",
+				"ciphertext": "AAAAAAAAAAAAAAAAAAAAAA",
 				"version": 1
 			}`,
 			wantStatusCode: http.StatusBadRequest,
@@ -94,7 +103,7 @@ func TestVaultAPIRejectsInvalidBase64(t *testing.T) {
 			name: "invalid_ciphertext_base64",
 			payload: `{
 				"id": "item-1",
-				"nonce": "YWJjZGVm",
+				"nonce": "AAAAAAAAAAAAAAAA",
 				"ciphertext": "invalid!!!base64",
 				"version": 1
 			}`,
@@ -106,7 +115,7 @@ func TestVaultAPIRejectsInvalidBase64(t *testing.T) {
 			payload: `{
 				"id": "item-1",
 				"nonce": "",
-				"ciphertext": "MTIzNDU2",
+				"ciphertext": "AAAAAAAAAAAAAAAAAAAAAA",
 				"version": 1
 			}`,
 			wantStatusCode: http.StatusBadRequest,
@@ -116,7 +125,7 @@ func TestVaultAPIRejectsInvalidBase64(t *testing.T) {
 			name: "empty_ciphertext",
 			payload: `{
 				"id": "item-1",
-				"nonce": "YWJjZGVm",
+				"nonce": "AAAAAAAAAAAAAAAA",
 				"ciphertext": "",
 				"version": 1
 			}`,
@@ -145,7 +154,7 @@ func TestVaultAPIRejectsInvalidBase64(t *testing.T) {
 				TOTPSecret:    nil,
 				TOTPEnabled:   false,
 			}
-			handler.put(rec, req, user)
+			handler.writeItem(rec, req, user)
 
 			if rec.Code != tt.wantStatusCode {
 				t.Errorf("status code = %d, want %d", rec.Code, tt.wantStatusCode)
@@ -170,7 +179,7 @@ func TestVaultAPIRejectsInvalidBase64(t *testing.T) {
 func TestVaultAPIReportsVaultQuota(t *testing.T) {
 	t.Parallel()
 	handler := New(&mockAuthenticator{}, &mockRepository{items: nil, putErr: sqlite.ErrVaultFull}, "https://example.com")
-	req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/vault/items/item-0", strings.NewReader(`{"id":"item-0","nonce":"YWJj","ciphertext":"ZGVm","version":1}`))
+	req := httptest.NewRequestWithContext(t.Context(), http.MethodPut, "/api/vault/items/item-0", strings.NewReader(`{"id":"item-0","nonce":"AAAAAAAAAAAAAAAA","ciphertext":"AAAAAAAAAAAAAAAAAAAAAA","version":1}`))
 	req.Header.Set("Origin", "https://example.com")
 	req.Header.Set("X-Csrf-Token", "csrf-token")
 	req.AddCookie(testCookie("csrf", "csrf-token"))

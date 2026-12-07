@@ -11,20 +11,12 @@
 Passgen is one Go process with two HTTP listeners:
 
 ```text
-Browser
-  |
-  | HTTPS (Nginx in production)
-  v
-Frontend listener :8080
-  | serves web/dist and proxies /api/
-  v
-Backend listener :8090
-  | auth and vault handlers
-  v
-SQLite (WAL, one writer connection)
+Browser → HTTPS → Nginx (production)
+  ├─ UI and assets → Go frontend :8080
+  └─ API → Go backend :8090 → SQLite (WAL, one pooled connection)
 ```
 
-The frontend listener is the public application origin. The backend listener is intended to be reachable only from the frontend process or the private container network. In a direct-TLS deployment both listeners may terminate TLS; behind Nginx, TLS terminates at Nginx and the Go listeners use HTTP on the private network.
+Nginx is the public origin in the production Compose stack. It sends API requests directly to the private backend and replaces client IP forwarding headers. In standalone mode, the Go frontend serves assets and proxies API requests to the backend listener. Neither topology needs a published backend port.
 
 ## Repository layout
 
@@ -62,8 +54,8 @@ docs/                    project and operations documentation
 2. The browser sends only serialized OPAQUE messages to the API.
 3. The server stores an OPAQUE registration record, credential identifier, and an encrypted vault envelope. It never stores the master password.
 4. A successful OPAQUE exchange returns an export key to the browser. The browser derives an AES-GCM vault key and an HMAC password-generation key with HKDF-SHA-256.
-5. The server creates an HttpOnly session cookie and a readable CSRF cookie. After a successful login, including the TOTP challenge, the browser stores the current vault unlock material in IndexedDB with a 15-minute local inactivity timestamp so a normal reload does not require another prompt. The record is removed on logout, session failure, or local idle expiry; it is not stored in localStorage.
-6. Administrators must complete TOTP setup before login can create a usable session. Users who enable TOTP complete a second login challenge.
+5. The server creates an HttpOnly session cookie and a readable CSRF cookie. Vault unlock material is kept in tab memory, not persisted in IndexedDB or localStorage by the active login flow. Reloading requires the vault to be unlocked again even if the server session still exists.
+6. Administrative endpoints require a session that has itself passed MFA. The initial administrator can enroll TOTP with a restricted session; successful enrollment rotates that session. Users with TOTP complete a second login challenge.
 
 ## Vault flow
 

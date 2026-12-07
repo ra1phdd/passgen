@@ -22,8 +22,8 @@ interface ToastContextValue {
 
 const ToastContext = createContext<ToastContextValue | null>(null)
 
-export function ToastProvider({ children }: { children: React.ReactNode }) {
-  const toast = useToast()
+export function ToastProvider({ children, isScopeCurrent }: { children: React.ReactNode; isScopeCurrent?: () => boolean }) {
+  const toast = useToast(isScopeCurrent)
 
   return (
     <ToastContext.Provider value={toast}>

@@ -34,27 +34,31 @@ There is no master-password recovery. Losing a master password makes that user's
 
 ## Quick start
 
-Requirements: Go 1.27.1 or newer, Node.js 22.22.2+ (Node 22 LTS) or a newer supported LTS, npm, and a browser with WebCrypto and WebAssembly support.
+Requirements: Go 1.27.1 or newer, Node.js 22.22.2+ (Node 22 LTS) or a newer supported LTS, npm, Make, and a browser with WebCrypto and WebAssembly support.
 
 ```bash
-cp .env.example .env
-go run ./cmd/opaque-keygen
-openssl rand -hex 32
+(
+  set -eC
+  umask 077
+  mkdir -p "$HOME/.config/passgen-dev-keys"
+  go run ./cmd/opaque-keygen > "$HOME/.config/passgen-dev-keys/opaque_server_material"
+  openssl rand -hex 32 > "$HOME/.config/passgen-dev-keys/totp_encryption_key"
+)
 ```
 
-Put the first command's output into `PASSGEN_OPAQUE_SERVER_MATERIAL` and the second command's output into `PASSGEN_TOTP_ENCRYPTION_KEY`. For a local HTTP-only run, set:
+Run the block once for a new local database. Reuse these files on subsequent starts. Configure local HTTP:
 
-```dotenv
-PASSGEN_PUBLIC_ORIGIN=http://127.0.0.1:8080
-PASSGEN_COOKIE_SECURE=false
-PASSGEN_ALLOW_EPHEMERAL_SECRETS=false
+```bash
+export PASSGEN_OPAQUE_SERVER_MATERIAL="file://$HOME/.config/passgen-dev-keys/opaque_server_material"
+export PASSGEN_TOTP_ENCRYPTION_KEY="file://$HOME/.config/passgen-dev-keys/totp_encryption_key"
+export PASSGEN_PUBLIC_ORIGIN=http://127.0.0.1:8080
+export PASSGEN_COOKIE_SECURE=false
 ```
 
 Build the web client and start both Go servers:
 
 ```bash
-npm ci --prefix web
-npm run build --prefix web
+make build-frontend
 go run ./cmd/main
 ```
 
@@ -64,20 +68,7 @@ For a disposable development instance only, `PASSGEN_ALLOW_EPHEMERAL_SECRETS=tru
 
 ## Production deployment
 
-The recommended layout is the included Docker Compose stack:
-
-```bash
-cd deploy
-cp .env.example .env
-# edit the domain, image/build settings, and secret values
-mkdir -p nginx/certs
-# place fullchain.pem and privkey.pem in nginx/certs/
-docker compose build
-docker compose up -d
-docker compose logs -f passgen
-```
-
-The stack exposes Nginx on ports 80 and 443 and keeps the Go listeners on the Compose network. Read [the deployment guide](docs/en/DEPLOYMENT.md) before exposing it publicly.
+Use [the deployment guide](docs/en/DEPLOYMENT.md) to configure and start the included Docker Compose stack. Only Nginx publishes ports 80 and 443; both Go listeners stay on the Compose network.
 
 ## Installation
 
@@ -87,52 +78,48 @@ Precompiled binaries are not yet available. Follow the building from source inst
 
 ### Docker images
 
-Two Docker images are available:
+For local HTTP only, build from the current source to get a new SQLite volume writable by UID/GID `65532:65532`. Prepare the [key files](docs/en/DEPLOYMENT.md#key-files) first. Compose with TLS is recommended for public use.
 
-**Standard image (root path `/`):**
 ```bash
-docker pull ghcr.io/ra1phdd/passgen:latest
-docker run -d -p 8080:8080 \
-  -e PASSGEN_PUBLIC_ORIGIN=https://your-domain.com \
-  -e PASSGEN_OPAQUE_SERVER_MATERIAL=your-opaque-key \
-  -e PASSGEN_TOTP_ENCRYPTION_KEY=your-totp-key \
-  -v ./data:/app/data \
-  ghcr.io/ra1phdd/passgen:latest
+base_path=               # leave empty for /, or set /passgen
+secret_dir=/var/lib/passgen-secrets
+docker build --build-arg PASSGEN_BASE_PATH="$base_path" -t passgen:standalone .
+docker run -d --name passgen-standalone \
+  --publish 127.0.0.1:8080:8080 \
+  --env PASSGEN_FRONTEND_ADDR=0.0.0.0:8080 \
+  --env PASSGEN_BACKEND_ADDR=127.0.0.1:8090 \
+  --env PASSGEN_BACKEND_PROXY_URL=http://127.0.0.1:8090 \
+  --env PASSGEN_DATABASE_PATH=/var/lib/passgen/passgen.db \
+  --env PASSGEN_PUBLIC_ORIGIN=http://127.0.0.1:8080 \
+  --env PASSGEN_COOKIE_SECURE=false \
+  --env PASSGEN_BASE_PATH="$base_path" \
+  --env PASSGEN_OPAQUE_SERVER_MATERIAL=file:///run/secrets/opaque_server_material \
+  --env PASSGEN_TOTP_ENCRYPTION_KEY=file:///run/secrets/totp_encryption_key \
+  --mount "type=bind,source=$secret_dir/opaque_server_material,target=/run/secrets/opaque_server_material,readonly" \
+  --mount "type=bind,source=$secret_dir/totp_encryption_key,target=/run/secrets/totp_encryption_key,readonly" \
+  --mount type=volume,source=passgen_standalone_data,target=/var/lib/passgen \
+  passgen:standalone
 ```
 
-**Subpath image (configured for `/passgen`):**
-```bash
-docker pull ghcr.io/ra1phdd/passgen-subpath:latest
-docker run -d -p 8080:8080 \
-  -e PASSGEN_PUBLIC_ORIGIN=https://your-domain.com/passgen \
-  -e PASSGEN_BASE_PATH=/passgen \
-  -e PASSGEN_OPAQUE_SERVER_MATERIAL=your-opaque-key \
-  -e PASSGEN_TOTP_ENCRYPTION_KEY=your-totp-key \
-  -v ./data:/app/data \
-  ghcr.io/ra1phdd/passgen-subpath:latest
-```
-
-Or use the production Docker Compose stack in `deploy/`.
+Open `http://127.0.0.1:8080` (or `http://127.0.0.1:8080/passgen/`). The `Origin` is identical in both modes. Keep the named volume and both key files when recreating the container. Do not mount an old data directory without verifying its database path and permissions.
 
 ### Building from source
 
-Requirements: Go 1.27.1+, Node.js 22.22.2+ (Node 22 LTS) or a newer supported LTS, npm
+Requirements: Go 1.27.1+, Node.js 22.22.2+ (Node 22 LTS) or a newer supported LTS, npm, and Make.
 
 ```bash
 # Clone the repository
 git clone https://github.com/ra1phdd/passgen.git
 cd passgen
 
-# Build frontend
-npm ci --prefix web
-npm run build --prefix web
+# Build frontend and backend
+make build
 
-# Build backend
-go build -o passgen ./cmd/main
-
-# Run
-./passgen
+# Run in the shell configured in Quick start
+./build/passgen
 ```
+
+Source builds compile the OPAQUE WASM module and package it with the JavaScript shim from the same Go toolchain. They do not modify the tracked files in `web/public`.
 
 ## Documentation
 

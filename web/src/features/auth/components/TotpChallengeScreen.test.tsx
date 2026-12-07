@@ -15,13 +15,13 @@ function mountScreen(totp = '', onTotpChange = vi.fn(), onCancel = vi.fn()) {
   roots.push(root)
   containers.push(container)
   const onSubmit = vi.fn((event: React.FormEvent) => event.preventDefault())
-  const render = (value: string, loading = false, ready = true) =>
+  const render = (value: string, loading = false, ready = true, error = '') =>
     act(() => root.render(
       <TotpChallengeScreen
         totp={value}
         loading={loading}
         ready={ready}
-        error=""
+        error={error}
         onTotpChange={onTotpChange}
         onSubmit={onSubmit}
         onCancel={onCancel}
@@ -162,6 +162,16 @@ describe('TotpChallengeScreen TOTP input', () => {
     expect(container.querySelector('[role="alert"]')?.textContent ?? '').toContain('6 цифр')
     expect(onSubmit).not.toHaveBeenCalled()
     expect(document.activeElement).toBe(container.querySelector('#totp'))
+    expect(container.querySelector('#totp')?.getAttribute('aria-invalid')).toBe('true')
+    expect(container.querySelector('#totp')?.getAttribute('aria-describedby')).toBe('challenge-error')
+  })
+
+  it('associates the server rejection with the app code field', () => {
+    const { container, render } = mountScreen()
+    render('123456', false, true, 'Код не принят')
+    expect(container.querySelector('#totp')?.getAttribute('aria-invalid')).toBe('true')
+    expect(container.querySelector('#totp')?.getAttribute('aria-describedby')).toBe('challenge-error')
+    expect(container.querySelector('#challenge-error')?.textContent).toBe('Код не принят')
   })
 
   it('accepts a complete issued-format backup code without auto-submitting', () => {

@@ -42,13 +42,14 @@ func TestSessionIdleTimeout(t *testing.T) {
 	// Создаем сессию
 	now := time.Now()
 	session := sqlite.Session{
-		ID:         "session-1",
-		TokenHash:  HashToken("token-value"),
-		CSRFHash:   HashToken("csrf-value"),
-		UserID:     user.ID,
-		CreatedAt:  now,
-		LastSeenAt: now.Add(-10 * time.Minute), // 10 минут назад
-		ExpiresAt:  now.Add(1 * time.Hour),
+		MFAVerified: false,
+		ID:          "session-1",
+		TokenHash:   HashToken("token-value"),
+		CSRFHash:    HashToken("csrf-value"),
+		UserID:      user.ID,
+		CreatedAt:   now,
+		LastSeenAt:  now.Add(-10 * time.Minute), // 10 минут назад
+		ExpiresAt:   now.Add(1 * time.Hour),
 	}
 	if err := repo.CreateSession(ctx, session); err != nil {
 		t.Fatalf("CreateSession() error = %v", err)
@@ -106,13 +107,14 @@ func TestSessionAbsoluteTimeout(t *testing.T) {
 	// Создаем сессию с истекшим absolute timeout
 	now := time.Now()
 	session := sqlite.Session{
-		ID:         "session-1",
-		TokenHash:  HashToken("token-value"),
-		CSRFHash:   HashToken("csrf-value"),
-		UserID:     user.ID,
-		CreatedAt:  now.Add(-2 * time.Hour),
-		LastSeenAt: now.Add(-5 * time.Minute), // В пределах idle timeout
-		ExpiresAt:  now.Add(-1 * time.Hour),   // Истек час назад
+		MFAVerified: false,
+		ID:          "session-1",
+		TokenHash:   HashToken("token-value"),
+		CSRFHash:    HashToken("csrf-value"),
+		UserID:      user.ID,
+		CreatedAt:   now.Add(-2 * time.Hour),
+		LastSeenAt:  now.Add(-5 * time.Minute), // В пределах idle timeout
+		ExpiresAt:   now.Add(-1 * time.Hour),   // Истек час назад
 	}
 	if err := repo.CreateSession(ctx, session); err != nil {
 		t.Fatalf("CreateSession() error = %v", err)
@@ -161,13 +163,14 @@ func TestSessionValidWithinTimeouts(t *testing.T) {
 	// Создаем валидную сессию
 	now := time.Now()
 	session := sqlite.Session{
-		ID:         "session-1",
-		TokenHash:  HashToken("token-value"),
-		CSRFHash:   HashToken("csrf-value"),
-		UserID:     user.ID,
-		CreatedAt:  now.Add(-10 * time.Minute),
-		LastSeenAt: now.Add(-2 * time.Minute), // В пределах idle timeout
-		ExpiresAt:  now.Add(50 * time.Minute), // В пределах absolute timeout
+		MFAVerified: false,
+		ID:          "session-1",
+		TokenHash:   HashToken("token-value"),
+		CSRFHash:    HashToken("csrf-value"),
+		UserID:      user.ID,
+		CreatedAt:   now.Add(-10 * time.Minute),
+		LastSeenAt:  now.Add(-2 * time.Minute), // В пределах idle timeout
+		ExpiresAt:   now.Add(50 * time.Minute), // В пределах absolute timeout
 	}
 	if err := repo.CreateSession(ctx, session); err != nil {
 		t.Fatalf("CreateSession() error = %v", err)
@@ -229,13 +232,14 @@ func TestSessionRevokedUserBlocked(t *testing.T) {
 	// Создаем валидную сессию
 	now := time.Now()
 	session := sqlite.Session{
-		ID:         "session-1",
-		TokenHash:  HashToken("token-value"),
-		CSRFHash:   HashToken("csrf-value"),
-		UserID:     user.ID,
-		CreatedAt:  now,
-		LastSeenAt: now,
-		ExpiresAt:  now.Add(1 * time.Hour),
+		MFAVerified: false,
+		ID:          "session-1",
+		TokenHash:   HashToken("token-value"),
+		CSRFHash:    HashToken("csrf-value"),
+		UserID:      user.ID,
+		CreatedAt:   now,
+		LastSeenAt:  now,
+		ExpiresAt:   now.Add(1 * time.Hour),
 	}
 	if err := repo.CreateSession(ctx, session); err != nil {
 		t.Fatalf("CreateSession() error = %v", err)

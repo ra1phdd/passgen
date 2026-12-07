@@ -1,53 +1,33 @@
+<div align="center">
+
+**English** | [Русский](../docs/ru/DEPLOYMENT.md)
+
+</div>
+
 # Passgen deployment
 
-This directory contains the recommended production layout:
+Follow the [production deployment guide](../docs/en/DEPLOYMENT.md) to create the two key files or convert an existing `.env` without changing the keys. Key files belong outside the checkout; `.env` contains only nonsecret deployment settings.
 
-- `docker-compose.yml` builds and runs the unprivileged Passgen container and Nginx.
-- `nginx.conf` terminates TLS, redirects HTTP, and proxies the public origin to the frontend listener.
-- The private Compose network gives Passgen a fixed address; only that address is trusted to supply the overwritten client-IP headers used by rate limiting.
-- `.env.example` contains deployment-only variables. Copy it to `.env`; `.env` is ignored by Git.
+## Start from this directory
 
-## First boot
+1. Copy `.env.example` to `.env`. Set `PASSGEN_DOMAIN` (hostname only) and the absolute `PASSGEN_SECRETS_DIR`. Leave `PASSGEN_BASE_PATH` empty or set the desired prefix, e.g. `/passgen`.
+2. Match `server_name` in `nginx.conf` to `PASSGEN_DOMAIN`. Place `fullchain.pem` and `privkey.pem` in `nginx/certs/`; never commit the private key.
+3. Validate and start:
 
-```bash
-cp .env.example .env
-go run ../cmd/opaque-keygen
-openssl rand -hex 32
-mkdir -p nginx/certs
-# copy the certificate and private key into nginx/certs/
-docker compose config
-docker compose build
-docker compose up -d
-docker compose logs -f passgen
-```
+   ```bash
+   docker compose config --quiet
+   export PASSGEN_REVISION="$(git rev-parse HEAD)"
+   docker compose build
+   docker compose up -d
+   docker compose ps
+   ```
 
-Before starting, replace `passwords.example.com` in `nginx.conf` with the value of `PASSGEN_DOMAIN`. The same domain is used to construct `PASSGEN_PUBLIC_ORIGIN=https://...` inside the application container.
+4. Check `https://<domain><prefix>/api/health` and `https://<domain><prefix>/api/ready`. On a new database, use the one-time setup token from `docker compose logs passgen` to create the first administrator and configure TOTP. Treat the token as a credential; do not copy it into permanent log archives.
 
-The setup token appears once in the Passgen container log when the database is empty. Use it to create the first administrator, then configure TOTP. Treat that log line as a credential and remove it from any long-term log archive after setup.
+Only Nginx publishes ports (80/443). It sends API requests directly to port 8090 and UI requests to port 8080, both private. Passgen trusts only the fixed Nginx address; Nginx replaces the incoming client-IP headers. SQLite remains at `/var/lib/passgen/passgen.db` in `passgen_data`. The image seeds new volumes for UID/GID `65532:65532`; see the deployment guide for existing storage.
 
-## Storage
+Replace renewed TLS files atomically and reload with `docker compose exec nginx nginx -s reload`.
 
-SQLite is stored in the named `passgen_data` volume at `/var/lib/passgen/passgen.db`. The application runs as UID/GID 65534. Back up the database together with the external OPAQUE and TOTP secrets, but keep the key backups separate from the database backup.
+## Local checks
 
-## Certificates
-
-The supplied Nginx configuration expects:
-
-```text
-nginx/certs/fullchain.pem
-nginx/certs/privkey.pem
-```
-
-Renew the files atomically and reload Nginx with `docker compose exec nginx nginx -s reload`. Do not put private keys in Git.
-
-## Validation
-
-Run `docker compose config` before deployment. After startup, check:
-
-```bash
-curl -fsS https://passwords.example.com/api/health
-docker compose ps
-docker compose logs --tail=100 passgen nginx
-```
-
-For backup, upgrade, incident response, and hardening guidance, read [../docs/deployment.md](../docs/deployment.md) and [../docs/operations.md](../docs/operations.md).
+From the repository root, run `python3 -B deploy/tests/test_deployment.py -v` with Docker Compose installed. The tests render with synthetic variables and never use `deploy/.env`.

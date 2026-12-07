@@ -58,7 +58,7 @@ describe('DetailPanel password reveal', () => {
     containers.push(container)
     roots.push(root)
     const selected: VaultItem = {
-      id: 'item-1', nonce: '', ciphertext: '', version: 1,
+      id: 'item-1', nonce: '', ciphertext: '', version: 1, revision: 'fixture',
       domain: 'example.com', account: 'Demo.Account+A',
       rules: { length: 16, digits: true, symbols: true },
     }
@@ -82,6 +82,20 @@ describe('DetailPanel password reveal', () => {
     expect(copy.disabled).toBe(true)
     await act(async () => copy.click())
     expect(passwordState.copySecret).not.toHaveBeenCalled()
+  })
+
+  it('does not generate a password when Enter is pressed in another dialog', () => {
+    passwordState.secret = ''
+    const { container } = renderPanel()
+    const dialog = container.appendChild(document.createElement('section'))
+    dialog.setAttribute('role', 'dialog')
+    const focus = dialog.appendChild(document.createElement('h2'))
+    focus.tabIndex = -1
+    focus.focus()
+    const event = new KeyboardEvent('keydown', { key: 'Enter', bubbles: true, cancelable: true })
+    act(() => { focus.dispatchEvent(event) })
+    expect(passwordState.generate).not.toHaveBeenCalled()
+    expect(event.defaultPrevented).toBe(false)
   })
 
   it('keeps saving rules available after closing the preview', () => {
@@ -160,6 +174,7 @@ describe('DetailPanel password reveal', () => {
       nonce: '',
       ciphertext: '',
       version: 1,
+      revision: 'fixture',
       domain: 'example.com',
       account: 'user',
       rules: { length: 16, digits: true, symbols: true },
@@ -199,6 +214,7 @@ describe('DetailPanel password reveal', () => {
       nonce: '',
       ciphertext: '',
       version: 1,
+      revision: 'fixture',
       domain: 'example.com',
       account: 'user',
       rules: { length: 16, digits: true, symbols: true },
@@ -234,7 +250,7 @@ describe('DetailPanel password reveal', () => {
     const root = createRoot(container)
     roots.push(root)
     const selected: VaultItem = {
-      id: 'item-1', nonce: '', ciphertext: '', version: 1,
+      id: 'item-1', nonce: '', ciphertext: '', version: 1, revision: 'fixture',
       domain: 'example.com', account: 'user',
       rules: { length: 16, digits: true, symbols: true },
     }
@@ -273,6 +289,7 @@ describe('DetailPanel password reveal', () => {
       nonce: '',
       ciphertext: '',
       version: 1,
+      revision: 'fixture',
       domain: 'example.com',
       account: 'user',
       rules: { length: 16, digits: true, symbols: true },
@@ -308,7 +325,7 @@ describe('DetailPanel password reveal', () => {
     const root = createRoot(container)
     roots.push(root)
     const selected: VaultItem = {
-      id: 'item-1', nonce: '', ciphertext: '', version: 1,
+      id: 'item-1', nonce: '', ciphertext: '', version: 1, revision: 'fixture',
       domain: 'example.com', account: 'user',
       rules: { length: 16, digits: true, symbols: true },
     }
@@ -342,7 +359,7 @@ describe('DetailPanel password reveal', () => {
     const root = createRoot(container)
     roots.push(root)
     const selected: VaultItem = {
-      id: 'item-1', nonce: '', ciphertext: '', version: 1,
+      id: 'item-1', nonce: '', ciphertext: '', version: 1, revision: 'fixture',
       domain: 'example.com', account: 'user',
       rules: { length: 16, digits: true, symbols: true },
     }

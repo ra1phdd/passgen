@@ -86,6 +86,29 @@ it('ADM-08: switches among cached tabs without sending another GET', async () =>
   expect(adminAPI.getSessions).toHaveBeenCalledOnce()
 })
 
+it('loads the next admin page explicitly and resets the cursor on refresh', async () => {
+  const laterUser: User = { ...member, id: 'later-id', username: 'later-user' }
+  vi.mocked(adminAPI.getUsers)
+    .mockResolvedValueOnce({ users: [admin, member], next_cursor: 'user-page-2' })
+    .mockRejectedValueOnce(new Error('503'))
+    .mockResolvedValueOnce({ users: [member, laterUser] })
+    .mockResolvedValueOnce({ users: [admin] })
+  await act(async () => root.render(<React.StrictMode><ToastProvider><AdminModal currentUser={admin} csrfToken="csrf" onClose={close} /></ToastProvider></React.StrictMode>))
+  expect(adminAPI.getUsers).toHaveBeenCalledExactlyOnceWith()
+  expect(container.textContent).not.toContain('later-user')
+  await click('Загрузить ещё')
+  expect(adminAPI.getUsers).toHaveBeenLastCalledWith('user-page-2')
+  expect(container.textContent).toContain('member')
+  await click('Повторить загрузку')
+  expect(adminAPI.getUsers).toHaveBeenLastCalledWith('user-page-2')
+  expect(container.textContent?.match(/member/g)).toHaveLength(1)
+  expect(container.textContent).toContain('later-user')
+  expect(button('Загрузить ещё')).toBeUndefined()
+  await click('Обновить список')
+  expect(adminAPI.getUsers).toHaveBeenLastCalledWith()
+  expect(container.textContent).not.toContain('later-user')
+})
+
 it('ADM-02: removes a confirmed deletion even when list refresh fails', async () => {
   vi.spyOn(window, 'confirm').mockReturnValue(true)
   vi.mocked(adminAPI.getUsers).mockResolvedValueOnce({ users: [admin, member] }).mockRejectedValueOnce(new Error('503'))
@@ -188,6 +211,7 @@ it('ADM-04: keeps the dialog open until the one-time invitation response arrives
 
 it('ADM-12: starts creation on the empty invitations tab and shows the one-time code there', async () => {
   vi.mocked(adminAPI.createInvitation).mockResolvedValueOnce({ token: 'test-invite', id: 'public-1', expires_at: '2099-01-01T00:00:00Z' } as Awaited<ReturnType<typeof adminAPI.createInvitation>>)
+  vi.mocked(adminAPI.getInvitations).mockResolvedValueOnce({ invitations: [] }).mockResolvedValueOnce({ invitations: [unusedInvitation] })
   await act(async () => render())
   await click('Приглашения')
   expect(container.textContent).toContain('Приглашений нет.')
@@ -198,6 +222,36 @@ it('ADM-12: starts creation on the empty invitations tab and shows the one-time 
 
 const unusedInvitation = { id: 'public-1', created_by: admin.id, created_at: '2026-01-01T00:00:00Z', expires_at: '2099-01-01T00:00:00Z', used: false }
 const adminSession = { id: 'admin-session', user_id: admin.id, username: admin.username, current: true, created_at: '2026-01-01T10:00:00Z', last_seen_at: '2026-01-01T12:00:00Z', expires_at: '2099-01-01T00:00:00Z' }
+
+it('hides an issued invitation after a newer successful refresh no longer lists it', async () => {
+  vi.mocked(adminAPI.createInvitation).mockResolvedValueOnce({ token: 'test-invite', id: unusedInvitation.id, expires_at: unusedInvitation.expires_at })
+  vi.mocked(adminAPI.getInvitations).mockResolvedValueOnce({ invitations: [unusedInvitation] }).mockRejectedValueOnce(new Error('503')).mockResolvedValueOnce({ invitations: [] })
+  await act(async () => render())
+  await click('Создать приглашение')
+  await click('Приглашения')
+  await click('Обновить список')
+  await click('Пользователи')
+  expect(button('Скопировать приглашение')).toBeDefined()
+  await click('Приглашения')
+  await click('Повторить загрузку')
+  await click('Пользователи')
+  expect(button('Скопировать приглашение')).toBeUndefined()
+})
+
+it('stops displaying an issued invitation at expiry without a server round trip', async () => {
+  vi.useFakeTimers()
+  try {
+    const expires_at = new Date(Date.now() + 1000).toISOString()
+    vi.mocked(adminAPI.createInvitation).mockResolvedValueOnce({ token: 'test-invite', id: 'fixture', expires_at })
+    await act(async () => render())
+    await click('Создать приглашение')
+    expect(button('Скопировать приглашение')).toBeDefined()
+    await act(async () => vi.advanceTimersByTimeAsync(1000))
+    expect(button('Скопировать приглашение')).toBeUndefined()
+  } finally {
+    vi.useRealTimers()
+  }
+})
 
 it('ADM-03: removes only the revoked one-time code after successful revocation', async () => {
   vi.spyOn(window, 'confirm').mockReturnValue(true)
