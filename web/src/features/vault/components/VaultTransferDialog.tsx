@@ -8,7 +8,7 @@ import '../styles/transfer.scss'
 export type { TransferEntry } from './TransferEntrySelection'
 
 type TransferFormat = 'txt' | 'csv' | 'json'
-type TransferMode = 'export' | 'backup' | 'import'
+type TransferMode = 'export' | 'import'
 type ImportResult = { added: number; skipped: number; conflicts: number; duplicates: number }
 type PreparedImport = {
   entries: readonly TransferEntry[]
@@ -38,7 +38,7 @@ export function VaultTransferDialog({ onClose, entries, exportPasswords, exportB
   const [opening, setOpening] = React.useState(false)
   const [message, setMessage] = React.useState('')
   const [error, setError] = React.useState('')
-  const [format, setFormat] = React.useState<TransferFormat>('csv')
+  const [format, setFormat] = React.useState<TransferFormat | 'passgen'>('passgen')
   const [zip, setZip] = React.useState(false)
   const [plainConsent, setPlainConsent] = React.useState(false)
   const [zipPassword, setZipPassword] = React.useState('')
@@ -51,13 +51,13 @@ export function VaultTransferDialog({ onClose, entries, exportPasswords, exportB
   const [master, setMaster] = React.useState('')
   const [exportSelection, setExportSelection] = React.useState<ReadonlySet<string>>(() => new Set(entries.map(({ id }) => id)))
   const exportIds = React.useMemo(() => new Set(entries.filter(({ id }) => exportSelection.has(id)).map(({ id }) => id)), [entries, exportSelection])
-  const exportReady = zip ? zipPassword.length >= 12 && zipPassword === zipRepeat : plainConsent
-  const idleLabel = mode === 'export' ? 'Скачать пароли' : mode === 'backup' ? 'Скачать .passgen' : preview ? 'Восстановить записи' : 'Открыть архив'
+  const isBackup = format === 'passgen'
+  const exportReady = isBackup ? !issuedKey : zip ? zipPassword.length >= 12 && zipPassword === zipRepeat : plainConsent
+  const idleLabel = mode === 'export' ? (isBackup ? 'Скачать .passgen' : 'Скачать пароли') : preview ? 'Восстановить записи' : 'Открыть архив'
   const progress = busy ? (mode === 'import' ? 'Восстанавливаем…' : 'Готовим файл…') : opening ? 'Открываем архив…' : ''
   const openReady = !!backup && (!backup.needsKey || /^[A-Za-z0-9_-]{43}$/.test(recoveryKey.trim()))
   const importReady = !!preview && !!master && importIds.size > 0
-  const submitDisabled = busy || opening || (mode !== 'import' && exportIds.size === 0) ||
-    (mode === 'export' && !exportReady) || (mode === 'backup' && !!issuedKey) || (mode === 'import' && !(preview ? importReady : openReady))
+  const submitDisabled = busy || opening || (mode === 'export' ? exportIds.size === 0 || !exportReady : !(preview ? importReady : openReady))
 
   React.useLayoutEffect(() => () => {
     task.current?.abort()
@@ -83,10 +83,10 @@ export function VaultTransferDialog({ onClose, entries, exportPasswords, exportB
     }
   }, [busy, dialogRef, error, message, mode, opening, preview])
   React.useEffect(() => {
-    if (!message || mode !== 'export') return
+    if (!message || mode !== 'export' || isBackup) return
     const timer = setTimeout(() => setMessage(''), 2_500)
     return () => clearTimeout(timer)
-  }, [message, mode])
+  }, [message, mode, isBackup])
 
   function resetImport() {
     fileSelection.current = null
@@ -119,6 +119,17 @@ export function VaultTransferDialog({ onClose, entries, exportPasswords, exportB
     setIssuedKey('')
     setZipPassword('')
     setZipRepeat('')
+  }
+
+  function chooseFormat(next: TransferFormat | 'passgen') {
+    setFormat(next)
+    setPlainConsent(false)
+    setZip(false)
+    setZipPassword('')
+    setZipRepeat('')
+    setIssuedKey('')
+    setMessage('')
+    setError('')
   }
 
   async function selectBackup(file: File | null) {
@@ -186,10 +197,11 @@ export function VaultTransferDialog({ onClose, entries, exportPasswords, exportB
     setMaster('')
     try {
       let success = 'Готово!'
-      if (mode === 'export') await exportPasswords({ format, archivePassword: zip ? zipPassword : undefined, selectedIds: exportIds }, signal)
-      else if (mode === 'backup') {
-        const key = await exportBackup(exportIds, signal)
-        if (!signal.aborted) setIssuedKey(key)
+      if (mode === 'export') {
+        if (format === 'passgen') {
+          const key = await exportBackup(exportIds, signal)
+          if (!signal.aborted) setIssuedKey(key)
+        } else await exportPasswords({ format, archivePassword: zip ? zipPassword : undefined, selectedIds: exportIds }, signal)
       } else if (preview) {
         const { added, skipped, conflicts, duplicates } = await preview.commit({ master, selectedIds: importIds }, signal)
         if (!signal.aborted) {
@@ -220,22 +232,24 @@ export function VaultTransferDialog({ onClose, entries, exportPasswords, exportB
           <button type="button" className="icon-button modal-close" aria-label="Закрыть импорт и экспорт" disabled={busy} onClick={close}><X size={16} /></button>
         </div>
         <div className="admin-tabs" role="group" aria-label="Действие с хранилищем">
-          <button type="button" className={mode === 'export' ? 'active' : undefined} aria-pressed={mode === 'export'} disabled={busy} onClick={() => choose('export')}>Пароли</button>
-          <button type="button" className={mode === 'backup' ? 'active' : undefined} aria-pressed={mode === 'backup'} disabled={busy} onClick={() => choose('backup')}>Копия .passgen</button>
-          <button type="button" className={mode === 'import' ? 'active' : undefined} aria-pressed={mode === 'import'} disabled={busy} onClick={() => choose('import')}>Импорт .passgen</button>
+          <button type="button" className={mode === 'export' ? 'active' : undefined} aria-pressed={mode === 'export'} disabled={busy} onClick={() => choose('export')}>Экспорт</button>
+          <button type="button" className={mode === 'import' ? 'active' : undefined} aria-pressed={mode === 'import'} disabled={busy} onClick={() => choose('import')}>Импорт</button>
         </div>
         <form key={mode} onSubmit={submit} aria-busy={busy || opening}>
           {mode !== 'import' && <TransferEntrySelection entries={entries} selectedIds={exportIds} disabled={busy || !!issuedKey}
             onChange={(ids) => { setExportSelection(ids); setMessage(''); setError('') }} />}
-          {mode === 'export' ? <>
+          {mode === 'export' && (
             <label><span id={formatLabelID}>Формат</span>
               <span className="vault-transfer-select">
-                <select aria-labelledby={formatLabelID} value={format} disabled={busy} onChange={(event) => { setFormat(event.target.value as TransferFormat); setPlainConsent(false); setMessage('') }}>
+                <select aria-labelledby={formatLabelID} value={format} disabled={busy} onChange={(event) => chooseFormat(event.target.value as TransferFormat | 'passgen')}>
+                  <option value="passgen">.passgen</option>
                   <option value="csv">CSV</option><option value="txt">TXT</option><option value="json">JSON</option>
                 </select>
                 <ChevronDown size={16} aria-hidden="true" />
               </span>
             </label>
+          )}
+          {mode === 'export' && !isBackup ? <>
             <label className="switch-label">Защитить паролем (AES ZIP)
               <input type="checkbox" name="encrypt-zip" disabled={busy} checked={zip} onChange={(event) => {
                 setZip(event.target.checked); setPlainConsent(false); setZipPassword(''); setZipRepeat(''); setMessage('')
@@ -251,7 +265,7 @@ export function VaultTransferDialog({ onClose, entries, exportPasswords, exportB
                 <input type="checkbox" name="allow-plaintext" disabled={busy} checked={plainConsent} onChange={(event) => { setPlainConsent(event.target.checked); setMessage('') }} /><span className="switch" />
               </label>
             </>}
-          </> : mode === 'backup' ? <>
+          </> : mode === 'export' ? <>
             <p className="muted">Переносимая зашифрованная копия выбранных записей. Сохраните файл и отдельный ключ восстановления. Вместе они дают доступ к паролям в копии без входа и 2FA.</p>
             {issuedKey && <div className="vault-recovery-key">
               <strong>Ключ восстановления</strong>

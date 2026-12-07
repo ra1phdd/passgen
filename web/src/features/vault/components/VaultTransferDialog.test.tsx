@@ -54,8 +54,19 @@ function enter(el: HTMLInputElement | HTMLSelectElement, value: string) {
   })
 }
 
+it('offers only export and import with .passgen selected by default', () => {
+  render()
+  const tabs = container.querySelectorAll('[aria-label="Действие с хранилищем"] button')
+  expect([...tabs].map(tab => tab.textContent)).toEqual(['Экспорт', 'Импорт'])
+  expect(tabs[0].getAttribute('aria-pressed')).toBe('true')
+  expect(container.querySelector('select')?.value).toBe('passgen')
+  expect(input('allow-plaintext')).toBeNull()
+  expect(button('Скачать .passgen').disabled).toBe(false)
+})
+
 it('requires explicit consent before downloading unencrypted passwords', async () => {
   const { exportPasswords } = render()
+  enter(container.querySelector('select')!, 'csv')
   expect(button('Скачать пароли').disabled).toBe(true)
   act(() => input('allow-plaintext').click())
   await act(async () => button('Скачать пароли').click())
@@ -66,6 +77,7 @@ it('requires explicit consent before downloading unencrypted passwords', async (
 
 it('sends only checked rows for plaintext and disables the empty selection', async () => {
   const { exportPasswords } = render()
+  enter(container.querySelector('select')!, 'csv')
   expect(entryCheckbox('first.example')?.checked).toBe(true)
   expect(entryCheckbox('second.example')?.checked).toBe(true)
   act(() => input('allow-plaintext').click())
@@ -81,7 +93,6 @@ it('sends only checked rows for plaintext and disables the empty selection', asy
 it('keeps global selection across pages without rendering the entire list', async () => {
   const many = Array.from({ length: 51 }, (_, n) => ({ id: `${n}`, domain: `entry-${n}.example`, account: 'fixture' }))
   const { exportBackup } = render(many)
-  act(() => button('Копия .passgen').click())
   expect(container.querySelectorAll('input[type="checkbox"]')).toHaveLength(50)
   expect(entryCheckbox('entry-50.example')).toBeUndefined()
   act(() => button('Снять выбор').click())
@@ -97,14 +108,15 @@ it('keeps global selection across pages without rendering the entire list', asyn
   expect(exportBackup).toHaveBeenCalledWith(new Set(['0', '50']), expect.any(AbortSignal))
 })
 
-it('does not silently reselect excluded rows when switching export tabs', async () => {
+it('does not silently reselect excluded rows when switching export formats', async () => {
   const { exportBackup } = render()
+  enter(container.querySelector('select')!, 'csv')
   act(() => entryCheckbox('first.example').click())
-  act(() => button('Копия .passgen').click())
+  enter(container.querySelector('select')!, 'passgen')
   expect(entryCheckbox('first.example').checked).toBe(false)
   await act(async () => button('Скачать .passgen').click())
   expect(exportBackup).toHaveBeenCalledWith(new Set(['two']), expect.any(AbortSignal))
-  act(() => button('Пароли').click())
+  enter(container.querySelector('select')!, 'csv')
   expect(entryCheckbox('first.example').checked).toBe(false)
 })
 
@@ -113,7 +125,6 @@ it('shows preparation and completion on the backup button and resets when changi
   let finish!: (key: string) => void
   exportBackup.mockImplementationOnce(() => new Promise(resolve => { finish = resolve }))
 
-  act(() => button('Копия .passgen').click())
   act(() => entryCheckbox('second.example').click())
   act(() => button('Скачать .passgen').click())
   expect(exportBackup).toHaveBeenCalledWith(new Set(['one']), expect.any(AbortSignal))
@@ -123,15 +134,16 @@ it('shows preparation and completion on the backup button and resets when changi
   await act(async () => finish(recovery))
   expect(submit.textContent).toBe('Готово!')
   expect(container.querySelector('code')?.textContent).toBe(recovery)
-  act(() => button('Пароли').click())
-  expect(button('Скачать пароли')).toBeDefined()
+  act(() => button('Импорт').click())
+  expect(button('Открыть архив')).toBeDefined()
   expect(container.textContent).not.toContain(recovery)
+  act(() => button('Экспорт').click())
+  expect(button('Скачать .passgen').disabled).toBe(false)
 })
 
 it('keeps failures out of the success state and allows retrying', async () => {
   const { exportBackup } = render()
   exportBackup.mockRejectedValueOnce(new Error('Ошибка экспорта'))
-  act(() => button('Копия .passgen').click())
   await act(async () => button('Скачать .passgen').click())
   expect(container.querySelector('[role="alert"]')?.textContent).toBe('Ошибка экспорта')
   expect(button('Скачать .passgen').disabled).toBe(false)
@@ -152,7 +164,7 @@ it('lets the user request a password-protected TXT export instead of plaintext',
 
 it('opens a legacy backup without master confirmation and restores only the checked rows', async () => {
   const { prepareImport, commit } = render()
-  act(() => button('Импорт .passgen').click())
+  act(() => button('Импорт').click())
   const file = new File(['test fixture'], 'vault.passgen')
   await chooseFile(file)
   expect(input('master')).toBeNull()
@@ -182,7 +194,7 @@ it('opens a legacy backup without master confirmation and restores only the chec
 
 it('clears the portable recovery key before prompting for the target master password', async () => {
   const { prepareImport, commit } = render()
-  act(() => button('Импорт .passgen').click())
+  act(() => button('Импорт').click())
   const file = new File(['test fixture'], 'portable.passgen')
   await chooseFile(file)
   expect(input('master')).toBeNull()
@@ -201,7 +213,7 @@ it('ignores a late preview when a different file with the same name is selected'
   const { prepareImport, commit } = render()
   let finishOld!: (value: Awaited<ReturnType<typeof prepareImport>>) => void
   prepareImport.mockImplementationOnce(() => new Promise(resolve => { finishOld = resolve }))
-  act(() => button('Импорт .passgen').click())
+  act(() => button('Импорт').click())
   const oldFile = new File(['old fixture'], 'vault.passgen')
   const newFile = new File(['new fixture'], 'vault.passgen')
   await chooseFile(oldFile)
@@ -218,13 +230,13 @@ it('ignores a late preview when a different file with the same name is selected'
 
 it('releases the preview when changing tabs and cancels pending work on unmount', async () => {
   const { prepareImport } = render()
-  act(() => button('Импорт .passgen').click())
+  act(() => button('Импорт').click())
   await chooseFile(new File(['fixture'], 'vault.passgen'))
   await act(async () => button('Открыть архив')?.click())
   expect(prepareImport).toHaveBeenCalledTimes(1)
-  act(() => button('Пароли').click())
+  act(() => button('Экспорт').click())
   expect(prepareImport.mock.calls[0][1].aborted).toBe(true)
-  act(() => button('Импорт .passgen').click())
+  act(() => button('Импорт').click())
   expect(input('master')).toBeNull()
   expect(button('Открыть архив').disabled).toBe(true)
   await chooseFile(new File(['new fixture'], 'vault.passgen'))
@@ -238,7 +250,7 @@ it('releases the preview when changing tabs and cancels pending work on unmount'
 it('clears the target master password on failure but retains the preview for a deliberate retry', async () => {
   const { prepareImport, commit } = render()
   commit.mockRejectedValueOnce(new Error('Неверный мастер-пароль'))
-  act(() => button('Импорт .passgen').click())
+  act(() => button('Импорт').click())
   await chooseFile(new File(['fixture'], 'vault.passgen'))
   await act(async () => button('Открыть архив').click())
   act(() => entryCheckbox('first.example').click())
