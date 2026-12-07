@@ -1,7 +1,9 @@
 package sqlite
 
 import (
+	"crypto/sha256"
 	"database/sql"
+	"encoding/binary"
 	"errors"
 	"path/filepath"
 	"testing"
@@ -32,6 +34,22 @@ VALUES ('legacy', 'large', x'04', zeroblob(?), 'created', 'updated')`, MaxVaultE
 	assertVaultUsage(t, db, "many", [2]int{MaxVaultItems + 1, (MaxVaultItems + 1) * 3})
 	assertVaultUsage(t, db, "large", [2]int{1, MaxVaultEncryptedBytes + 2})
 	repo := &Repository{db: db}
+	// An inherited over-quota vault must not accept a digest for its first 10,000 rows.
+	items, err := repo.List(ctx, "many")
+	if err != nil || len(items) != MaxVaultItems+1 {
+		t.Fatalf("read legacy over-quota vault: %d rows, %v", len(items), err)
+	}
+	var frame []byte
+	for _, item := range items[:MaxVaultItems] {
+		for _, field := range []string{item.ID, item.Revision} {
+			frame = binary.BigEndian.AppendUint32(frame, uint32(len(field)))
+			frame = append(frame, field...)
+		}
+	}
+	prefix := sha256.Sum256(frame)
+	if _, err := repo.ImportItems(ctx, "many", VaultImportBatch{Items: nil, Snapshot: &prefix}); !errors.Is(err, ErrVaultImportSnapshotChanged) {
+		t.Fatalf("over-quota vault accepted a truncated snapshot: %v", err)
+	}
 	newItem := Item{ID: "fresh", Nonce: []byte{1}, Ciphertext: []byte{2}, Version: 1, Revision: ""}
 	for _, owner := range []string{"many", "large"} {
 		if err := repo.Put(ctx, owner, newItem); !errors.Is(err, ErrVaultFull) {
@@ -123,7 +141,7 @@ VALUES ('large', 'user-1', x'01', zeroblob(?), 'created', 'updated'),
 	go func() {
 		<-ready
 		item := Item{ID: "restored", Nonce: make([]byte, VaultNonceSize), Ciphertext: make([]byte, 16), Version: 1, Revision: ""}
-		_, err := importer.ImportItems(ctx, "user-1", []Item{item})
+		_, err := importer.ImportItems(ctx, "user-1", VaultImportBatch{Items: []Item{item}, Snapshot: nil})
 		imported <- err
 	}()
 	go func() {

@@ -13,11 +13,27 @@ const (
 	VaultNonceSize = 12
 	// MaxVaultCiphertextSize is the decoded ciphertext limit per record.
 	MaxVaultCiphertextSize = 4 << 10
+	// MaxSavedVaultCiphertextSize includes the overhead of a saved password after import.
+	MaxSavedVaultCiphertextSize = 5 << 10
 	// MaxVaultPageSize limits the number of records in a paginated response.
 	MaxVaultPageSize = 64
 	// MaxVaultLegacySize bounds a compatibility response without pagination.
 	MaxVaultLegacySize = 256
 )
+
+// IsSavedVaultItemID reports whether the ID uses the archive-scoped saved-record namespace.
+func IsSavedVaultItemID(id string) bool {
+	const prefix = "saved-"
+	if len(id) != len(prefix)+43 || id[:len(prefix)] != prefix {
+		return false
+	}
+	for _, ch := range id[len(prefix):] {
+		if (ch < 'A' || ch > 'Z') && (ch < 'a' || ch > 'z') && (ch < '0' || ch > '9') && ch != '-' && ch != '_' {
+			return false
+		}
+	}
+	return true
+}
 
 // VaultPageQuery selects a bounded window. Legacy requests keep their ID order.
 type VaultPageQuery struct {
@@ -46,9 +62,11 @@ func (r *Repository) ListPage(ctx context.Context, userID string, query VaultPag
 	}
 	rows, err := r.db.QueryContext(ctx, `SELECT rowid, CASE WHEN octet_length(id) <= ? THEN id END,
   CASE WHEN octet_length(nonce) <= ? THEN nonce END,
-  CASE WHEN octet_length(ciphertext) <= ? THEN ciphertext END,
+  CASE WHEN octet_length(ciphertext) <= CASE
+    WHEN length(id) = 49 AND substr(id, 1, 6) = 'saved-' AND substr(id, 7) NOT GLOB '*[^A-Za-z0-9_-]*' THEN ? ELSE ? END
+    THEN ciphertext END,
   format_version, CASE WHEN octet_length(revision) <= 32 THEN revision END
-  FROM vault_items `+order, MaxVaultItemIDSize, VaultNonceSize, MaxVaultCiphertextSize, userID, query.After, query.Limit+1)
+  FROM vault_items `+order, MaxVaultItemIDSize, VaultNonceSize, MaxSavedVaultCiphertextSize, MaxVaultCiphertextSize, userID, query.After, query.Limit+1)
 	if err != nil {
 		return VaultPage{}, fmt.Errorf("query vault page: %w", err)
 	}

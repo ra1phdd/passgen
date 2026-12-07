@@ -34,10 +34,12 @@ export function DetailPanel({
   const toast = useToastContext()
   const [showAdvanced, setShowAdvanced] = useState(false)
   const lengthHintId = useId()
+  const isSaved = !!selected && 'savedPassword' in selected
+  const editingRules = !isSaved && rulesChanged
   const validLength = isValidPasswordLength(rules.length)
   const revealRef = useRef<HTMLButtonElement>(null)
-  const generateRef = useRef<HTMLButtonElement>(null)
-  const focusAfterAction = useRef<{ itemId: string; target: 'reveal' | 'generate' } | null>(null)
+  const openResultRef = useRef<HTMLButtonElement>(null)
+  const focusAfterAction = useRef<{ itemId: string; target: 'reveal' | 'open' } | null>(null)
 
   const handlePasswordGenerated = () => {
     toast.success('Пароль сгенерирован', {
@@ -47,7 +49,7 @@ export function DetailPanel({
   }
 
   const handleCopySecret = async () => {
-    if (rulesChanged) return
+    if (editingRules) return
     try {
       await copySecret()
     } catch {
@@ -58,7 +60,7 @@ export function DetailPanel({
     }
   }
 
-  const { secret, secretVisible, copied, error: generationError, generating, canGenerate, copySecret, toggleSecretVisible, closeSecret, generate } =
+  const { secret, secretVisible, copied, error: generationError, generating, canGenerate, copySecret, toggleSecretVisible, closeSecret, openSavedSecret, generate } =
     usePasswordGeneration(vaultKey, selected, rules, handlePasswordGenerated)
   const legacyLength = !validLength && canGenerate
   const displayLength = validLength ? rules.length : legacyLength ? secret.length : 0
@@ -73,7 +75,7 @@ export function DetailPanel({
     if (request.target === 'reveal' && !secret && generating) return
     focusAfterAction.current = null
     if (request.target === 'reveal' && secret) revealRef.current?.focus()
-    if (request.target === 'generate') generateRef.current?.focus()
+    if (request.target === 'open') openResultRef.current?.focus()
   }, [selected?.id, secret, generating, generationError])
 
   if (!selected) {
@@ -99,28 +101,33 @@ export function DetailPanel({
         </button>
       </div>
 
-      <div className="rule-summary">
-        {displayLength > 0 && <span>{displayLength} символов</span>}
-        <span>Буквы</span>
-        {rules.digits && <span>Цифры</span>}
-        {rules.symbols && <span>Спецсимволы</span>}
-      </div>
-      {legacyLength && (
-        <p className="rule-feedback">Сохранённые правила содержат дробную длину. Пароль не изменён.</p>
+      {isSaved ? (
+        <p className="saved-record-badge detail-saved-record-badge">Сохранённый · только чтение</p>
+      ) : (
+        <>
+          <div className="rule-summary">
+            {displayLength > 0 && <span>{displayLength} символов</span>}
+            <span>Буквы</span>
+            {rules.digits && <span>Цифры</span>}
+            {rules.symbols && <span>Спецсимволы</span>}
+          </div>
+          {legacyLength && (
+            <p className="rule-feedback">Сохранённые правила содержат дробную длину. Пароль не изменён.</p>
+          )}
+          <button
+            className="advanced-toggle"
+            type="button"
+            aria-expanded={showAdvanced}
+            aria-controls="detail-rules-editor"
+            onClick={() => setShowAdvanced((v) => !v)}
+          >
+            <span>Правила</span>
+            <span>{showAdvanced ? '−' : '+'}</span>
+          </button>
+        </>
       )}
 
-      <button
-        className="advanced-toggle"
-        type="button"
-        aria-expanded={showAdvanced}
-        aria-controls="detail-rules-editor"
-        onClick={() => setShowAdvanced((v) => !v)}
-      >
-        <span>Правила</span>
-        <span>{showAdvanced ? '−' : '+'}</span>
-      </button>
-
-      {showAdvanced && (
+      {!isSaved && showAdvanced && (
         <div className="create-rules" id="detail-rules-editor">
           <label>
             Длина
@@ -172,10 +179,10 @@ export function DetailPanel({
             >
               <span className="secret-text">
                 {!secretVisible && <SpoilerParticles revealed={secretVisible} />}
-                {secret}
+                {isSaved && !secretVisible ? '•'.repeat(secret.length) : secret}
               </span>
             </button>
-            <button className="icon-button" title="Скопировать" aria-label="Скопировать пароль" onClick={handleCopySecret} disabled={rulesChanged}>
+            <button className="icon-button" title="Скопировать" aria-label="Скопировать пароль" onClick={handleCopySecret} disabled={editingRules}>
               <Copy size={16} />
             </button>
             <button
@@ -184,7 +191,7 @@ export function DetailPanel({
               title="Закрыть результат"
               aria-label="Закрыть результат"
               onClick={() => {
-                focusAfterAction.current = { itemId: selected.id, target: 'generate' }
+                focusAfterAction.current = { itemId: selected.id, target: 'open' }
                 closeSecret()
               }}
             >
@@ -192,7 +199,7 @@ export function DetailPanel({
             </button>
             {copied && <div className="copy-toast" role="status">Скопировано</div>}
           </div>
-          {rulesChanged && (
+          {editingRules && (
             <p className="rule-feedback">Предпросмотр. Сохраните правила, чтобы скопировать пароль.</p>
           )}
         </>
@@ -200,27 +207,28 @@ export function DetailPanel({
         <>
           {generationError && <p className="error" role="alert">{generationError}</p>}
           <button
-            ref={generateRef}
+            ref={openResultRef}
             type="button"
-            className="generate-button"
-            disabled={!canGenerate}
+            className={isSaved ? 'open-saved-button' : 'generate-button'}
+            disabled={isSaved ? !vaultKey : !canGenerate}
             aria-disabled={generating || undefined}
             onBlur={() => { focusAfterAction.current = null }}
             onClick={() => {
-              if (generating || !canGenerate) return
+              if (!vaultKey || generating || (!isSaved && !canGenerate)) return
               focusAfterAction.current = { itemId: selected.id, target: 'reveal' }
-              void generate()
+              if (isSaved) openSavedSecret()
+              else void generate()
             }}
           >
             <span>
               <KeyRound size={16} />
-              {generating ? 'Генерируем...' : 'Сгенерировать'}
+              {isSaved ? 'Открыть сохранённый пароль' : generating ? 'Генерируем...' : 'Сгенерировать'}
             </span>
             <ArrowRight size={16} />
           </button>
         </>
       )}
-      {rulesChanged && (
+      {editingRules && (
         <button type="button" className="text-button save-rules-action" onClick={onSaveRules} disabled={savingRules || !validLength}>
           {savingRules ? 'Сохраняем...' : 'Сохранить изменения'}
         </button>

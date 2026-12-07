@@ -27,6 +27,19 @@ const item: VaultItem = {
 }
 
 describe('VaultList keyboard navigation', () => {
+  it('labels saved records without showing the password or derivation rules', () => {
+    const container = document.body.appendChild(document.createElement('div'))
+    containers.push(container)
+    const root = createRoot(container)
+    roots.push(root)
+    const savedPassword = 'Synthetic list fixture'
+    act(() => root.render(<VaultList items={[{ ...item, savedPassword }]} selectedId={null} onSelect={vi.fn()} />))
+
+    expect(container.textContent).toContain('Сохранённый · только чтение')
+    expect(container.textContent).not.toContain(savedPassword)
+    expect(container.querySelector('.item-rules')).toBeNull()
+  })
+
   it.each([[true, true], [true, false], [false, true], [false, false]])('shows only enabled rules (digits %s, symbols %s)', (digits, symbols) => {
     const container = document.createElement('div')
     document.body.append(container)

@@ -34,11 +34,12 @@ export const vaultAPI = {
     return api(`/api/vault/items?${query}`, { signal })
   },
 
-  async importItems(items: readonly (EncryptedRecord & { id: string })[], options: { csrf: string; proof: string; signal: AbortSignal }): Promise<VaultImportResult> {
+  async importItems(items: readonly (EncryptedRecord & { id: string })[], options: { csrf: string; proof: string; signal: AbortSignal; snapshot?: string }): Promise<VaultImportResult> {
     // Leave room for the transport deadlines to return a response.
     return api('/api/vault/import', {
       method: 'POST',
-      headers: { 'X-Csrf-Token': options.csrf, 'X-Vault-Import-Proof': options.proof },
+      headers: { 'X-Csrf-Token': options.csrf, 'X-Vault-Import-Proof': options.proof,
+        ...(options.snapshot === undefined ? {} : { 'X-Vault-Import-Snapshot': options.snapshot }) },
       body: JSON.stringify({ items: items.map(({ id, version, nonce, ciphertext }) => ({ id, version, nonce, ciphertext })) }),
       signal: options.signal,
     }, { timeoutMs: 95_000 })

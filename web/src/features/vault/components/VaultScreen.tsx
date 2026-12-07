@@ -4,9 +4,11 @@ import { VaultList } from './VaultList'
 import { DetailPanel } from './DetailPanel'
 import { CreatePasswordModal } from './CreatePasswordModal'
 import { VaultTransferDialog } from './VaultTransferDialog'
-import { useVault, type VaultItem } from '../hooks/useVault'
+import { openRecord, useVault, type VaultItem } from '../hooks/useVault'
 import { vaultAPI } from '../../../core/api/vault'
-import { buildVaultBackup, openVaultBackup } from '../transfer/vaultBackup'
+import { buildVaultBackup, prepareVaultBackup } from '../transfer/vaultBackup'
+import { filterImportDuplicates } from '../transfer/importDuplicates'
+import { importSnapshotDigest, readImportSnapshot } from '../transfer/importSnapshot'
 import { defaultRules as getDefaultRules, type PasswordRules } from '../../../generator'
 import { useNotifications } from '../../../shared/hooks/useNotifications'
 import { useToastContext } from '../../../shared/context/ToastContext'
@@ -549,27 +551,49 @@ export function VaultScreen({
 
       {transferOpen && !vaultDialogBlocked && (
         <VaultTransferDialog onClose={() => setTransferOpen(false)}
-          exportPasswords={async (options, signal) => {
+          entries={items.map(({ id, domain, account, savedPassword }) => ({ id, domain, account, saved: savedPassword !== undefined }))}
+          exportPasswords={async ({ selectedIds, ...options }, signal) => {
             const scope = transferScope(signal)
             const { buildPasswordExport } = await import('../transfer/passwordExport')
-            const file = await buildPasswordExport({ ...options, ...scope, entries: items })
+            const file = await buildPasswordExport({ ...options, ...scope, entries: items.filter(item => selectedIds.has(item.id)) })
             downloadFile(file.blob, file.filename, signal)
           }}
-          exportBackup={async (signal) => {
-            const blob = await buildVaultBackup({ ...transferScope(signal), entries: items })
+          exportBackup={async (selectedIds, signal) => {
+            const { blob, recoveryKey } = await buildVaultBackup({ ...transferScope(signal), entries: items.filter(item => selectedIds.has(item.id)) })
             downloadFile(blob, 'passgen-vault.passgen', signal)
+            return recoveryKey
           }}
-          importBackup={async ({ file, master }, signal) => {
-            const scope = transferScope(signal)
-            const incoming = await openVaultBackup({ ...scope, blob: file })
-            const { confirmVaultMaster } = await import('../../auth/hooks/confirmVaultMaster')
-            const proof = await confirmVaultMaster({ ...transferScope(signal), master, username: user.username, csrfToken })
-            transferScope(signal)
-            try {
-              // The list in this tab may be stale; classify every ID in the server transaction.
-              return await vaultAPI.importItems(incoming, { csrf: csrfToken, proof, signal })
-            } finally {
-              if (scope.isCurrent()) await loadVault()
+          prepareImport={async ({ file, recoveryKey }, previewSignal) => {
+            const prepared = await prepareVaultBackup({ ...transferScope(previewSignal), blob: file, recoveryKey })
+            return {
+              entries: prepared.entries,
+              commit: async ({ master, selectedIds }, signal) => {
+                const scope = transferScope(signal)
+                const incoming = await prepared.materialize(selectedIds, scope.isCurrent)
+                const live = await readImportSnapshot(signal)
+                const existing = []
+                for (const row of live) {
+                  transferScope(signal)
+                  const item = await openRecord(vaultKey, user.id, row)
+                  if (!item) throw new Error('Некоторые записи недоступны. Нельзя надёжно проверить дубликаты.')
+                  existing.push({ ...item, saved: item.savedPassword !== undefined })
+                }
+                const { rows, duplicates } = await filterImportDuplicates({ ...scope, incoming, existing })
+                const snapshot = await importSnapshotDigest(live)
+                const { confirmVaultMaster } = await import('../../auth/hooks/confirmVaultMaster')
+                const proof = await confirmVaultMaster({ ...transferScope(signal), master, username: user.username, csrfToken })
+                transferScope(signal)
+                try {
+                  return { ...await vaultAPI.importItems(rows, { csrf: csrfToken, proof, signal, snapshot }), duplicates }
+                } catch (failure) {
+                  if (failure instanceof Error && 'code' in failure && failure.code === 'vault_import_snapshot_changed') {
+                    throw new Error('Хранилище изменилось во время проверки. Повторите импорт, чтобы заново проверить дубликаты.')
+                  }
+                  throw failure
+                } finally {
+                  if (scope.isCurrent()) await loadVault()
+                }
+              },
             }
           }} />
       )}

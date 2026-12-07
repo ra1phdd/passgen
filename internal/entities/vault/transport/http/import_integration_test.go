@@ -33,6 +33,7 @@ func TestVaultImportAcceptsFullVault(t *testing.T) {
 	}
 	req.Header.Set("Origin", "https://example.com")
 	req.Header.Set("X-Csrf-Token", "fixture")
+	req.Header.Set("X-Vault-Import-Snapshot", emptyVaultSnapshot)
 	req.AddCookie(testCookie("csrf", "fixture"))
 	started := time.Now()
 	response, err := client.Do(req)

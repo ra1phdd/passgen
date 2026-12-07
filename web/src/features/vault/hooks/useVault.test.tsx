@@ -1,9 +1,12 @@
 // @vitest-environment jsdom
 import React, { act, useCallback } from 'react'
 import { createRoot, type Root } from 'react-dom/client'
+// @ts-expect-error The browser tsconfig does not include Node types.
+import { webcrypto } from 'node:crypto'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { vaultAPI } from '../../../core/api'
 import { decryptVaultItem, encryptVaultItem } from '../../../core/crypto'
+import { decryptVaultItem as openEncryptedItem, encrypt as sealBytes, encryptVaultItem as sealVaultItem } from '../../../crypto'
 import { savePendingVaultCreate } from './pendingVaultCreate'
 import { useVault, type VaultItem } from './useVault'
 
@@ -24,7 +27,7 @@ vi.mock('../../../core/crypto', () => ({
 
 const roots: Root[] = []
 const containers: HTMLElement[] = []
-const vaultKey = new Uint8Array([1])
+const vaultKey = new Uint8Array(32).fill(1)
 
 const alternateRules = { length: 32, digits: false, symbols: false }
 
@@ -74,6 +77,11 @@ function Harness({ onSelected, draftRules }: { onSelected: (item: VaultItem | nu
       </button>
       <button type="button" onClick={() => void state.loadVault()}>Refresh</button>
       <button type="button" onClick={() => void state.retryRecoveredCreate()}>Retry pending create</button>
+      <button type="button" onClick={() => {
+        const draft = { ...state.filtered[0], rules: draftRules }
+        delete draft.savedPassword
+        void state.updateItem(draft)
+      }}>Update without saved field</button>
     </>
   )
 }
@@ -115,10 +123,66 @@ afterEach(() => {
   vi.mocked(vaultAPI.updateItem).mockReset()
   vi.mocked(decryptVaultItem).mockReset()
   vi.clearAllMocks()
+  vi.unstubAllGlobals()
   window.sessionStorage.clear()
 })
 
 describe('useVault selection and mutations', () => {
+  it('loads the exact saved password only from the encrypted payload and allows deletion', async () => {
+    vi.stubGlobal('crypto', webcrypto)
+    const savedPassword = '  Synthetic-é\u0301🔑  '
+    const sealed = await sealVaultItem(vaultKey, 'user-1', original.id, {
+      domain: original.domain, account: original.account, rules: original.rules, savedPassword,
+    })
+    const row = { id: original.id, revision: original.revision, ...sealed }
+    const noisyRow = { ...row, savedPassword: 'ignored plain fixture' }
+    vi.mocked(vaultAPI.getItems).mockResolvedValueOnce({ items: [noisyRow] })
+    let opening: ReturnType<typeof openEncryptedItem>
+    vi.mocked(decryptVaultItem).mockImplementationOnce((...args) => opening = openEncryptedItem(...args))
+    vi.mocked(vaultAPI.deleteItem).mockResolvedValueOnce(undefined)
+    const { container, onSelected } = await mountHarness()
+    await act(async () => { await opening })
+
+    act(() => container.querySelectorAll('button')[0].click())
+    expect(onSelected).toHaveBeenLastCalledWith({ ...original, ...row, savedPassword })
+    expect(container.querySelector('[data-testid="unreadable"]')?.textContent).toBe('0')
+
+    await act(async () => container.querySelectorAll('button')[3].click())
+    expect(vaultAPI.deleteItem).toHaveBeenCalledWith(original.id, 'csrf-token')
+    expect(onSelected).toHaveBeenLastCalledWith(null)
+  })
+
+  it('counts an encrypted invalid saved password as unreadable', async () => {
+    vi.stubGlobal('crypto', webcrypto)
+    const bytes = new TextEncoder().encode(JSON.stringify({
+      domain: original.domain, account: original.account, rules: original.rules, savedPassword: null,
+    }))
+    const sealed = await sealBytes(vaultKey, bytes, `passgen-vault-item-v1:user-1:${original.id}`)
+    vi.mocked(vaultAPI.getItems).mockResolvedValueOnce({ items: [{ ...original, ...sealed }] })
+    let opening: ReturnType<typeof openEncryptedItem>
+    vi.mocked(decryptVaultItem).mockImplementationOnce((...args) => opening = openEncryptedItem(...args))
+
+    const { container } = await mountHarness()
+    await act(async () => { await expect(opening).rejects.toThrow('Invalid saved password') })
+
+    expect(container.querySelector('[data-testid="ids"]')?.textContent).toBe('')
+    expect(container.querySelector('[data-testid="unreadable"]')?.textContent).toBe('1')
+  })
+
+  it.each(['Update rules', 'Update without saved field'])('rejects rule writes to a saved record: %s', async (action) => {
+    vi.mocked(decryptVaultItem).mockResolvedValueOnce({
+      domain: original.domain, account: original.account, rules: original.rules, savedPassword: 'Synthetic123!',
+    })
+    const { container } = await mountHarness()
+    const button = [...container.querySelectorAll('button')].find((candidate) => candidate.textContent?.trim() === action)
+
+    await act(async () => button!.click())
+
+    expect(vaultAPI.updateItem).not.toHaveBeenCalled()
+    expect(encryptVaultItem).not.toHaveBeenCalled()
+    expect(container.querySelector('[data-testid="error"]')?.textContent).toContain('только для чтения')
+  })
+
   it('keeps the exact fractional rules of a historical record available for selection', async () => {
     const historical = { ...original, rules: { ...original.rules, length: 18.5 } }
     vi.mocked(decryptVaultItem).mockResolvedValueOnce({
@@ -167,7 +231,10 @@ describe('useVault selection and mutations', () => {
     expect(vaultAPI.updateItem).not.toHaveBeenCalled()
   })
 
-  it('does not replay a pending create containing fractional rules', async () => {
+  it.each([
+    { rules: { ...original.rules, length: 18.5 } },
+    { rules: original.rules, savedPassword: 'Synthetic journal fixture' },
+  ])('does not replay a pending create that cannot be created through the generation form', async (payload) => {
     expect(savePendingVaultCreate('user-1', {
       id: '00000000-0000-4000-8000-000000000001',
       nonce: 'AAAAAAAAAAAAAAAA',
@@ -177,7 +244,7 @@ describe('useVault selection and mutations', () => {
     vi.mocked(decryptVaultItem).mockResolvedValueOnce({
       domain: original.domain,
       account: original.account,
-      rules: { ...original.rules, length: 18.5 },
+      ...payload,
     })
     vi.mocked(vaultAPI.getItems).mockResolvedValueOnce({ items: [] })
     vi.mocked(vaultAPI.createItem).mockResolvedValueOnce({ revision: 'replayed' })

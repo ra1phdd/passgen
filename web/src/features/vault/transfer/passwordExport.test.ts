@@ -71,6 +71,36 @@ async function unzipStoredAes256(archive: Uint8Array<ArrayBuffer>, passphrase: s
 }
 
 describe('buildPasswordExport', () => {
+  it('exports saved and generated passwords in input order without deriving a saved record', async () => {
+    const savedPassword = '  Synthetic-é\u0301🔑  '
+    const saved = { ...entries[0], domain: 'not a derivable hostname', savedPassword }
+    const [generatedRow] = await expectedRows([entries[1]])
+    const { blob } = await passwordExport.buildPasswordExport({ entries: [saved, entries[1]], vaultKey, format: 'json', isCurrent })
+
+    expect(JSON.parse(await blob.text())).toEqual([
+      { domain: saved.domain, account: saved.account, password: savedPassword },
+      generatedRow,
+    ])
+  })
+
+  it.each(['txt', 'csv'] as const)('preserves quotes, newlines and spaces in a saved %s credential', async (format) => {
+    const savedPassword = '  Synthetic "🔑"\r\n test  '
+    const saved = { domain: 'example.test', account: 'fixture', rules: entries[0].rules, savedPassword }
+    const { blob } = await passwordExport.buildPasswordExport({ entries: [saved], vaultKey, format, isCurrent })
+
+    const expected = format === 'txt'
+      ? 'Domain: "example.test"\nAccount: "fixture"\nPassword:   Synthetic "🔑"\r\n test  \n'
+      : 'url,username,password\r\n"example.test","fixture","  Synthetic ""🔑""\r\n test  "\r\n'
+    expect(await blob.text()).toBe(expected)
+  })
+
+  it.each([undefined, null, '', 'short', 'S'.repeat(129)])('rejects a present but invalid saved field rather than deriving a different password', async (value) => {
+    const invalid = { ...entries[0], savedPassword: value } as VaultItemPayload
+
+    await expect(passwordExport.buildPasswordExport({ entries: [invalid], vaultKey, format: 'json', isCurrent }))
+      .rejects.toThrow('Unable to build password export')
+  })
+
   it('exports only JSON credentials in input order using the production generator', async () => {
     const { filename, blob } = await passwordExport.buildPasswordExport({ entries, vaultKey, format: 'json', isCurrent })
 

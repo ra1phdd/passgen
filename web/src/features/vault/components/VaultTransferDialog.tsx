@@ -1,25 +1,41 @@
 import React from 'react'
 import { ChevronDown, X } from 'lucide-react'
 import { useFocusTrap } from '../../../shared/hooks/useFocusTrap'
-import { MAX_BACKUP_SIZE } from '../transfer/vaultBackup'
+import { backupNeedsRecoveryKey, MAX_BACKUP_SIZE } from '../transfer/vaultBackup'
+import { TransferEntrySelection, type TransferEntry } from './TransferEntrySelection'
 import '../styles/transfer.scss'
 
+export type { TransferEntry } from './TransferEntrySelection'
+
 type TransferFormat = 'txt' | 'csv' | 'json'
-type ImportResult = { added: number; skipped: number; conflicts: number }
+type TransferMode = 'export' | 'backup' | 'import'
+type ImportResult = { added: number; skipped: number; conflicts: number; duplicates: number }
+type PreparedImport = {
+  entries: readonly TransferEntry[]
+  commit: (options: { master: string; selectedIds: ReadonlySet<string> }, signal: AbortSignal) => Promise<ImportResult>
+}
+type BackupSelection = { file: File; needsKey: boolean; token: object }
 
 interface VaultTransferDialogProps {
   onClose: () => void
-  exportPasswords: (options: { format: TransferFormat; archivePassword?: string }, signal: AbortSignal) => Promise<void>
-  exportBackup: (signal: AbortSignal) => Promise<void>
-  importBackup: (options: { file: File; master: string }, signal: AbortSignal) => Promise<ImportResult>
+  entries: readonly TransferEntry[]
+  exportPasswords: (options: { format: TransferFormat; archivePassword?: string; selectedIds: ReadonlySet<string> }, signal: AbortSignal) => Promise<void>
+  exportBackup: (selectedIds: ReadonlySet<string>, signal: AbortSignal) => Promise<string>
+  // Its signal is aborted on invalidation or successful commit, not when preparation resolves.
+  prepareImport: (options: { file: File; recoveryKey?: string }, signal: AbortSignal) => Promise<PreparedImport>
 }
 
-export function VaultTransferDialog({ onClose, exportPasswords, exportBackup, importBackup }: VaultTransferDialogProps) {
+export function VaultTransferDialog({ onClose, entries, exportPasswords, exportBackup, prepareImport }: VaultTransferDialogProps) {
   const dialogRef = useFocusTrap<HTMLDivElement>()
   const formatLabelID = React.useId()
   const task = React.useRef<AbortController | null>(null)
-  const [mode, setMode] = React.useState<'export' | 'backup' | 'import'>('export')
+  // The preparation signal stays live through the preview so its owner can release data on abort.
+  const previewTask = React.useRef<AbortController | null>(null)
+  const fileSelection = React.useRef<object | null>(null)
+  const fileInput = React.useRef<HTMLInputElement>(null)
+  const [mode, setMode] = React.useState<TransferMode>('export')
   const [busy, setBusy] = React.useState(false)
+  const [opening, setOpening] = React.useState(false)
   const [message, setMessage] = React.useState('')
   const [error, setError] = React.useState('')
   const [format, setFormat] = React.useState<TransferFormat>('csv')
@@ -27,34 +43,138 @@ export function VaultTransferDialog({ onClose, exportPasswords, exportBackup, im
   const [plainConsent, setPlainConsent] = React.useState(false)
   const [zipPassword, setZipPassword] = React.useState('')
   const [zipRepeat, setZipRepeat] = React.useState('')
-  const [file, setFile] = React.useState<File | null>(null)
+  const [backup, setBackup] = React.useState<BackupSelection | null>(null)
+  const [preview, setPreview] = React.useState<(PreparedImport & { backup: BackupSelection }) | null>(null)
+  const [importIds, setImportIds] = React.useState<ReadonlySet<string>>(() => new Set())
+  const [recoveryKey, setRecoveryKey] = React.useState('')
+  const [issuedKey, setIssuedKey] = React.useState('')
   const [master, setMaster] = React.useState('')
+  const [exportSelection, setExportSelection] = React.useState<ReadonlySet<string>>(() => new Set(entries.map(({ id }) => id)))
+  const exportIds = React.useMemo(() => new Set(entries.filter(({ id }) => exportSelection.has(id)).map(({ id }) => id)), [entries, exportSelection])
   const exportReady = zip ? zipPassword.length >= 12 && zipPassword === zipRepeat : plainConsent
-  const idleLabel = mode === 'export' ? 'Скачать пароли' : mode === 'backup' ? 'Скачать .passgen' : 'Восстановить записи'
-  const progress = busy ? (mode === 'import' ? 'Восстанавливаем…' : 'Готовим файл…') : message
-  const submitDisabled = busy || (mode === 'export' && !exportReady) || (mode === 'backup' && !!message) || (mode === 'import' && (!file || !master))
+  const idleLabel = mode === 'export' ? 'Скачать пароли' : mode === 'backup' ? 'Скачать .passgen' : preview ? 'Восстановить записи' : 'Открыть архив'
+  const progress = busy ? (mode === 'import' ? 'Восстанавливаем…' : 'Готовим файл…') : opening ? 'Открываем архив…' : ''
+  const openReady = !!backup && (!backup.needsKey || /^[A-Za-z0-9_-]{43}$/.test(recoveryKey.trim()))
+  const importReady = !!preview && !!master && importIds.size > 0
+  const submitDisabled = busy || opening || (mode !== 'import' && exportIds.size === 0) ||
+    (mode === 'export' && !exportReady) || (mode === 'backup' && !!issuedKey) || (mode === 'import' && !(preview ? importReady : openReady))
 
-  React.useEffect(() => () => task.current?.abort(), [])
+  React.useLayoutEffect(() => () => {
+    task.current?.abort()
+    previewTask.current?.abort()
+    fileSelection.current = null
+  }, [])
+  React.useLayoutEffect(() => {
+    if (!preview) return
+    const dialog = dialogRef.current
+    const first = dialog?.querySelector<HTMLInputElement>('.vault-transfer-entry-list input')
+    const group = dialog?.querySelector<HTMLFieldSetElement>('.vault-transfer-entries')
+    const target = first ?? group
+    target?.focus()
+  }, [dialogRef, preview])
+  React.useLayoutEffect(() => {
+    if (mode !== 'import' || busy || opening || (!message && !error)) return
+    const dialog = dialogRef.current
+    if (preview) dialog?.querySelector<HTMLInputElement>('[name="master"]')?.focus()
+    else {
+      const next = dialog?.querySelector<HTMLElement>('[name="recovery-key"], button[type="submit"]:not(:disabled)')
+      const target = next ?? fileInput.current
+      target?.focus()
+    }
+  }, [busy, dialogRef, error, message, mode, opening, preview])
   React.useEffect(() => {
-    if (!message || mode === 'import') return
+    if (!message || mode !== 'export') return
     const timer = setTimeout(() => setMessage(''), 2_500)
     return () => clearTimeout(timer)
   }, [message, mode])
 
-  function choose(mode: 'export' | 'backup' | 'import') {
-    setMode(mode)
+  function resetImport() {
+    fileSelection.current = null
+    previewTask.current?.abort()
+    previewTask.current = null
+    setBackup(null)
+    setOpening(false)
+    setPreview(null)
+    setImportIds(new Set())
+    setRecoveryKey('')
+    setMaster('')
+  }
+
+  function close() {
+    if (task.current) return
+    resetImport()
+    setIssuedKey('')
+    setZipPassword('')
+    setZipRepeat('')
+    onClose()
+  }
+
+  function choose(next: TransferMode) {
+    if (task.current || next === mode) return
+    setMode(next)
     setMessage('')
     setError('')
     setPlainConsent(false)
-    setFile(null)
-    setMaster('')
+    resetImport()
+    setIssuedKey('')
     setZipPassword('')
     setZipRepeat('')
   }
 
+  async function selectBackup(file: File | null) {
+    if (task.current) return
+    resetImport()
+    setMessage('')
+    setError('')
+    if (!file) return
+    if (file.size > MAX_BACKUP_SIZE) {
+      setError('Резервная копия слишком велика.')
+      return
+    }
+    const token = {}
+    fileSelection.current = token
+    try {
+      const needsKey = await backupNeedsRecoveryKey(file)
+      if (fileSelection.current === token) setBackup({ file, needsKey, token })
+    } catch (failure) {
+      if (fileSelection.current === token) setError(failure instanceof Error ? failure.message : 'Не удалось прочитать файл.')
+    }
+  }
+
+  async function openBackup(selection: BackupSelection) {
+    if (previewTask.current) return
+    const controller = new AbortController()
+    previewTask.current = controller
+    setOpening(true)
+    setError('')
+    setMessage('')
+    setRecoveryKey('')
+    try {
+      const handle = await prepareImport({ file: selection.file, recoveryKey: selection.needsKey ? recoveryKey.trim() : undefined }, controller.signal)
+      if (!controller.signal.aborted) {
+        setPreview({ ...handle, backup: selection })
+        setImportIds(new Set(handle.entries.map(({ id }) => id)))
+      }
+    } catch (failure) {
+      if (controller.signal.aborted) return
+      controller.abort()
+      previewTask.current = null
+      setOpening(false)
+      setError(failure instanceof Error ? failure.message : 'Не удалось открыть архив.')
+    } finally {
+      if (previewTask.current === controller) setOpening(false)
+    }
+  }
+
   async function submit(event: React.FormEvent) {
     event.preventDefault()
-    if (task.current || (mode === 'export' && !exportReady) || (mode === 'import' && (!file || !master))) return
+    if (task.current || submitDisabled) return
+    if (mode === 'import') {
+      if (!backup || fileSelection.current !== backup.token) return
+      if (!preview) return openBackup(backup)
+      if (preview.backup !== backup || !previewTask.current || previewTask.current.signal.aborted) return
+    }
+
     const controller = new AbortController()
     task.current = controller
     const { signal } = controller
@@ -66,11 +186,18 @@ export function VaultTransferDialog({ onClose, exportPasswords, exportBackup, im
     setMaster('')
     try {
       let success = 'Готово!'
-      if (mode === 'export') await exportPasswords({ format, archivePassword: zip ? zipPassword : undefined }, signal)
-      else if (mode === 'backup') await exportBackup(signal)
-      else if (file) {
-        const { added, skipped, conflicts } = await importBackup({ file, master }, signal)
-        success = `Добавлено: ${added}. Пропущено: ${skipped}. Конфликтов: ${conflicts}. Существующие записи не перезаписаны.`
+      if (mode === 'export') await exportPasswords({ format, archivePassword: zip ? zipPassword : undefined, selectedIds: exportIds }, signal)
+      else if (mode === 'backup') {
+        const key = await exportBackup(exportIds, signal)
+        if (!signal.aborted) setIssuedKey(key)
+      } else if (preview) {
+        const { added, skipped, conflicts, duplicates } = await preview.commit({ master, selectedIds: importIds }, signal)
+        if (!signal.aborted) {
+          resetImport()
+          // A fresh import may use the same file and must trigger a new change event.
+          if (fileInput.current) fileInput.current.value = ''
+        }
+        success = `Добавлено: ${added}. Пропущено: ${skipped}. Конфликтов: ${conflicts}. Дубликатов не добавлено: ${duplicates}. Существующие записи не перезаписаны.`
       }
       if (!signal.aborted) {
         setPlainConsent(false)
@@ -87,17 +214,19 @@ export function VaultTransferDialog({ onClose, exportPasswords, exportBackup, im
   return (
     <div className="overlay" role="presentation">
       <div className="modal vault-transfer" ref={dialogRef} role="dialog" aria-modal="true" aria-labelledby="vault-transfer-title" tabIndex={-1}
-        onKeyDown={(event) => { if (event.key === 'Escape' && !task.current) onClose() }}>
+        onKeyDown={(event) => { if (event.key === 'Escape') close() }}>
         <div className="modal-heading">
           <h2 id="vault-transfer-title">Импорт и экспорт</h2>
-          <button type="button" className="icon-button modal-close" aria-label="Закрыть импорт и экспорт" disabled={busy} onClick={onClose}><X size={16} /></button>
+          <button type="button" className="icon-button modal-close" aria-label="Закрыть импорт и экспорт" disabled={busy} onClick={close}><X size={16} /></button>
         </div>
         <div className="admin-tabs" role="group" aria-label="Действие с хранилищем">
           <button type="button" className={mode === 'export' ? 'active' : undefined} aria-pressed={mode === 'export'} disabled={busy} onClick={() => choose('export')}>Пароли</button>
           <button type="button" className={mode === 'backup' ? 'active' : undefined} aria-pressed={mode === 'backup'} disabled={busy} onClick={() => choose('backup')}>Копия .passgen</button>
           <button type="button" className={mode === 'import' ? 'active' : undefined} aria-pressed={mode === 'import'} disabled={busy} onClick={() => choose('import')}>Импорт .passgen</button>
         </div>
-        <form onSubmit={submit} aria-busy={busy}>
+        <form key={mode} onSubmit={submit} aria-busy={busy || opening}>
+          {mode !== 'import' && <TransferEntrySelection entries={entries} selectedIds={exportIds} disabled={busy || !!issuedKey}
+            onChange={(ids) => { setExportSelection(ids); setMessage(''); setError('') }} />}
           {mode === 'export' ? <>
             <label><span id={formatLabelID}>Формат</span>
               <span className="vault-transfer-select">
@@ -117,28 +246,33 @@ export function VaultTransferDialog({ onClose, exportPasswords, exportBackup, im
               <label>Пароль архива<input name="zip-password" type="password" autoComplete="new-password" maxLength={1024} disabled={busy} value={zipPassword} onChange={(event) => { setZipPassword(event.target.value); setMessage('') }} /></label>
               <label>Повторите пароль архива<input name="zip-repeat" type="password" autoComplete="new-password" maxLength={1024} disabled={busy} value={zipRepeat} onChange={(event) => { setZipRepeat(event.target.value); setMessage('') }} /></label>
             </div> : <>
-              <p className="muted">Файл содержит все пароли в открытом виде. Любой, кто получит файл, сможет их прочитать.{format === 'csv' && ' Импортируйте CSV в менеджер паролей, не открывайте его в таблицах.'}</p>
+              <p className="muted">Файл содержит пароли выбранных записей в открытом виде. Любой, кто получит файл, сможет их прочитать.{format === 'csv' && ' Импортируйте CSV в менеджер паролей, не открывайте его в таблицах.'}</p>
               <label className="switch-label">Я понимаю риск открытого файла
                 <input type="checkbox" name="allow-plaintext" disabled={busy} checked={plainConsent} onChange={(event) => { setPlainConsent(event.target.checked); setMessage('') }} /><span className="switch" />
               </label>
             </>}
           </> : mode === 'backup' ? <>
-            <p className="muted">Зашифрованная копия записей и правил. Не содержит мастер-пароль, готовые пароли или ключ хранилища. Открывается только в исходном хранилище.</p>
+            <p className="muted">Переносимая зашифрованная копия выбранных записей. Сохраните файл и отдельный ключ восстановления. Вместе они дают доступ к паролям в копии без входа и 2FA.</p>
+            {issuedKey && <div className="vault-recovery-key">
+              <strong>Ключ восстановления</strong>
+              <code>{issuedKey}</code>
+              <p className="muted">Сохраните ключ отдельно от файла. После закрытия окна Passgen не сможет показать его снова.</p>
+            </div>}
           </> : <>
-            <p className="muted">Выберите резервную копию исходного хранилища. Добавятся только отсутствующие записи; существующие записи не перезаписываются.</p>
-            <label>Файл .passgen<input name="backup-file" type="file" accept=".passgen" disabled={busy} onChange={(event) => {
-              const next = event.target.files?.[0] ?? null
-              setMessage('')
-              setError(next && next.size > MAX_BACKUP_SIZE ? 'Резервная копия слишком велика.' : '')
-              setFile(next && next.size <= MAX_BACKUP_SIZE ? next : null)
-            }} /></label>
-            <label>Текущий мастер-пароль<input name="master" type="password" autoComplete="current-password" disabled={busy} value={master} onChange={(event) => { setMaster(event.target.value); setMessage('') }} /></label>
+            <p className="muted">В исходном хранилище пароли продолжат генерироваться. В другом хранилище их можно будет показать и скопировать, но не перегенерировать. Существующие записи не перезаписываются.</p>
+            <label>Файл .passgen<input ref={fileInput} name="backup-file" type="file" accept=".passgen" disabled={busy} onChange={(event) => void selectBackup(event.currentTarget.files?.[0] ?? null)} /></label>
+            {backup?.needsKey && !preview && <label key="recovery-key">Ключ восстановления<input name="recovery-key" type="password" autoComplete="off" autoCapitalize="none" spellCheck={false} disabled={opening} value={recoveryKey} onChange={(event) => { setRecoveryKey(event.target.value); setMessage('') }} /></label>}
+            {preview && <>
+              <TransferEntrySelection entries={preview.entries} selectedIds={importIds} disabled={busy}
+                onChange={(ids) => { setImportIds(ids); setMessage(''); setError('') }} />
+              {preview.entries.length > 0 && <label key="master">Текущий мастер-пароль<input name="master" type="password" autoComplete="current-password" disabled={busy} value={master} onChange={(event) => { setMaster(event.target.value); setMessage('') }} /></label>}
+            </>}
           </>}
-          <button type="submit" className="primary vault-transfer-submit" data-complete={message ? '' : undefined} disabled={submitDisabled}>
-            {progress || idleLabel}
+          <button type="submit" className="primary vault-transfer-submit" data-complete={mode !== 'import' && message ? '' : undefined} disabled={submitDisabled}>
+            {progress || (mode !== 'import' && message) || idleLabel}
           </button>
         </form>
-        <span className="vault-transfer-status" role="status">{progress}</span>
+        <span className={mode === 'import' && message ? 'vault-transfer-result' : 'vault-transfer-status'} role="status">{progress || message}</span>
         {error && <p className="error" role="alert">{error}</p>}
       </div>
     </div>

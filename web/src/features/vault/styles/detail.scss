@@ -206,7 +206,12 @@
 }
 
 /* Generate Button — Amber seal */
-.generate-button {
+.detail-saved-record-badge {
+  margin-bottom: var(--space-5);
+}
+
+.generate-button,
+.open-saved-button {
   position: relative;
   display: flex;
   justify-content: space-between;

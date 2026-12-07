@@ -21,17 +21,23 @@ beforeEach(() => {
   vi.mocked(generatePassword).mockReset().mockResolvedValue('generated-password')
 })
 
-function Harness({ selected, rules = selected.rules }: { selected: VaultItem; rules?: VaultItem['rules'] }) {
-  const { secret, copied, error, copySecret, generate, closeSecret } = usePasswordGeneration(testVaultKey, selected, rules)
+function Harness({ selected, rules = selected.rules, vaultKey = testVaultKey }: {
+  selected: VaultItem; rules?: VaultItem['rules']; vaultKey?: Uint8Array | null
+}) {
+  const { secret, secretVisible, copied, error, copySecret, generate, closeSecret, toggleSecretVisible, openSavedSecret } =
+    usePasswordGeneration(vaultKey, selected, rules)
 
   return (
     <>
       <output data-testid="secret">{secret}</output>
       <output data-testid="copy-status">{copied ? 'copied' : 'not-copied'}</output>
+      <output data-testid="visibility">{secretVisible ? 'visible' : 'hidden'}</output>
       {error && <p role="alert">{error}</p>}
       <button type="button" onClick={() => void copySecret().catch(() => undefined)}>Copy</button>
       <button type="button" onClick={() => void generate()}>Generate</button>
       <button type="button" onClick={closeSecret}>Close result</button>
+      <button type="button" onClick={toggleSecretVisible}>Toggle visibility</button>
+      <button type="button" onClick={openSavedSecret}>Open saved result</button>
     </>
   )
 }
@@ -49,18 +55,69 @@ afterEach(() => {
   else Reflect.deleteProperty(navigator, 'clipboard')
 })
 
-async function mountHarness(rules?: VaultItem['rules']) {
+async function mountHarness(rules?: VaultItem['rules'], item = selected) {
   const container = document.createElement('div')
   document.body.append(container)
   containers.push(container)
   const root = createRoot(container)
   roots.push(root)
-  act(() => root.render(<Harness selected={selected} rules={rules} />))
+  act(() => root.render(<Harness selected={item} rules={rules} />))
   await act(async () => { await Promise.resolve() })
   return { container, root }
 }
 
 describe('usePasswordGeneration', () => {
+  it('shows and copies the exact saved password without generation, then clears its clipboard copy on close', async () => {
+    const savedPassword = '  Synthetic-é\u0301🔑  '
+    const writeText = vi.fn().mockResolvedValue(undefined)
+    const readText = vi.fn().mockResolvedValue(savedPassword)
+    Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { readText, writeText } })
+    const draft = { ...selected.rules, length: 1 }
+    const { container } = await mountHarness(draft, { ...selected, savedPassword })
+    const [copy, generate, close, reveal, openSaved] = container.querySelectorAll<HTMLButtonElement>('button')
+    const secret = container.querySelector('[data-testid="secret"]')
+    const visibility = container.querySelector('[data-testid="visibility"]')
+
+    expect(secret?.textContent).toBe(savedPassword)
+    expect(visibility?.textContent).toBe('hidden')
+    act(() => reveal.click())
+    expect(visibility?.textContent).toBe('visible')
+    await act(async () => copy.click())
+    expect(writeText).toHaveBeenLastCalledWith(savedPassword)
+
+    await act(async () => close.click())
+    expect(visibility?.textContent).toBe('hidden')
+    expect(writeText).toHaveBeenLastCalledWith('')
+    await act(async () => generate.click())
+    expect(secret?.textContent).toBe('')
+    act(() => openSaved.click())
+    expect(secret?.textContent).toBe(savedPassword)
+    expect(visibility?.textContent).toBe('hidden')
+    expect(generatePassword).not.toHaveBeenCalled()
+  })
+
+  it('discards pending generation on selecting a saved record and hides a refreshed value', async () => {
+    let finishGenerated!: (value: string) => void
+    vi.mocked(generatePassword).mockImplementationOnce(() => new Promise((resolve) => { finishGenerated = resolve }))
+    const { container, root } = await mountHarness()
+    const item = { ...selected, id: 'item-saved', savedPassword: 'Synthetic before' }
+    const secret = container.querySelector('[data-testid="secret"]')
+
+    await act(async () => root.render(<Harness selected={item} />))
+    await act(async () => finishGenerated('stale-generated-value'))
+    expect(secret?.textContent).toBe(item.savedPassword)
+
+    act(() => container.querySelectorAll('button')[3].click())
+    const refreshed = { ...item, savedPassword: 'Synthetic after' }
+    await act(async () => root.render(<Harness selected={refreshed} />))
+    expect(secret?.textContent).toBe(refreshed.savedPassword)
+    expect(container.querySelector('[data-testid="visibility"]')?.textContent).toBe('hidden')
+
+    await act(async () => root.render(<Harness selected={refreshed} vaultKey={null} />))
+    await act(async () => container.querySelectorAll('button')[4].click())
+    expect(secret?.textContent).toBe('')
+  })
+
   it('copies the generated password and reports success only after completion', async () => {
     const writeText = vi.fn().mockResolvedValue(undefined)
     Object.defineProperty(navigator, 'clipboard', { configurable: true, value: { writeText } })

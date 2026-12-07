@@ -49,6 +49,29 @@ func TestVaultWriteFormatLimits(t *testing.T) {
 	}
 }
 
+func TestVaultImportAllowsBoundedSavedRecordOverhead(t *testing.T) {
+	t.Parallel()
+	handler := revisionFixture(t)
+	id := "saved-" + strings.Repeat("A", 43)
+	makeBatch := func(id string, size int) string {
+		return fmt.Sprintf(`{"items":[{"id":%q,"nonce":%q,"ciphertext":%q,"version":1}]}`, id,
+			base64.RawURLEncoding.EncodeToString(make([]byte, 12)), base64.RawURLEncoding.EncodeToString(make([]byte, size)))
+	}
+	if got := vaultRequest(t, handler, http.MethodPost, testImportPath, makeBatch(id, 4300)); got.Code != http.StatusOK {
+		t.Fatalf("import = %d: %s", got.Code, got.Body)
+	}
+	if got := vaultRequest(t, handler, http.MethodPost, testImportPath, makeBatch(id, 5121)); got.Code != http.StatusBadRequest {
+		t.Fatalf("oversize saved import = %d", got.Code)
+	}
+	if got := vaultRequest(t, handler, http.MethodPost, testImportPath, makeBatch("ordinary", 4300)); got.Code != http.StatusBadRequest {
+		t.Fatalf("oversize ordinary import = %d", got.Code)
+	}
+	rows := listVaultRecords(t, handler)
+	if len(rows) != 1 || rows[0]["id"] != id || rows[0]["ciphertext"] != base64.RawURLEncoding.EncodeToString(make([]byte, 4300)) {
+		t.Fatalf("imported saved row not visible: %d rows", len(rows))
+	}
+}
+
 func TestVaultListPagination(t *testing.T) {
 	t.Parallel()
 	handler := revisionFixture(t)

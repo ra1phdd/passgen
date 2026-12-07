@@ -46,13 +46,14 @@ export function VaultList({ items, selectedId, onSelect }: VaultListProps) {
               <span className="item-copy">
                 <strong>{item.domain}</strong>
                 <small>{item.account}</small>
+                {'savedPassword' in item && <span className="saved-record-badge">Сохранённый · только чтение</span>}
               </span>
-              <span className="item-rules" role="img"
+              {!('savedPassword' in item) && <span className="item-rules" role="img"
                 aria-label={`Длина: ${item.rules.length}${item.rules.digits ? ', цифры' : ''}${item.rules.symbols ? ', спецсимволы' : ''}`}>
                 <span className="item-length" title="Длина пароля">{item.rules.length}</span>
                 {item.rules.digits && <span className="item-rule-digits" title="Цифры"><Binary size={15} aria-hidden="true" /></span>}
                 {item.rules.symbols && <span className="item-rule-symbols" title="Спецсимволы"><Asterisk size={15} aria-hidden="true" /></span>}
-              </span>
+              </span>}
             </button>
           </li>
         ))}

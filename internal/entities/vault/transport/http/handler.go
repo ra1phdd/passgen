@@ -209,7 +209,7 @@ func (h *Handler) writeItem(w http.ResponseWriter, r *http.Request, user sqlite.
 		return
 	}
 	item.ID = id
-	record, err := item.decode()
+	record, err := item.decode(sqlite.MaxVaultCiphertextSize)
 	if err != nil {
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
@@ -246,7 +246,7 @@ func (h *Handler) writeItem(w http.ResponseWriter, r *http.Request, user sqlite.
 	}
 }
 
-func (item encryptedItemDTO) decode() (sqlite.Item, error) {
+func (item encryptedItemDTO) decode(maxCiphertextSize int) (sqlite.Item, error) {
 	if item.Nonce == "" || item.Ciphertext == "" {
 		return sqlite.Item{}, errors.New("invalid encrypted record")
 	}
@@ -267,7 +267,7 @@ func (item encryptedItemDTO) decode() (sqlite.Item, error) {
 	if len(ciphertext) < minCiphertextSize {
 		return sqlite.Item{}, errors.New("ciphertext too short")
 	}
-	if len(ciphertext) > sqlite.MaxVaultCiphertextSize {
+	if len(ciphertext) > maxCiphertextSize {
 		return sqlite.Item{}, errors.New("ciphertext too large")
 	}
 	return sqlite.Item{ID: item.ID, Nonce: nonce, Ciphertext: ciphertext, Version: item.Version, Revision: ""}, nil

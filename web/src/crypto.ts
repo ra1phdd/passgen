@@ -211,11 +211,23 @@ export async function openVaultEnvelope(
 export interface VaultItemPayload {
   domain: string;
   account: string;
+  savedPassword?: string;
   rules: {
     length: number;
     digits: boolean;
     symbols: boolean;
   };
+}
+
+export function readSavedPassword(payload: VaultItemPayload): string | undefined {
+  if (payload && typeof payload === 'object' && 'savedPassword' in payload) {
+    const value = payload.savedPassword;
+    if (typeof value !== 'string' || value.length < 6 || value.length > 128) {
+      throw new Error('Invalid saved password');
+    }
+    return value;
+  }
+  return undefined;
 }
 
 export async function encryptVaultItem(
@@ -224,6 +236,7 @@ export async function encryptVaultItem(
   itemId: string,
   payload: VaultItemPayload
 ): Promise<{ nonce: string; ciphertext: string; version: number }> {
+  readSavedPassword(payload);
   const plaintext = new TextEncoder().encode(JSON.stringify(payload));
   const associatedData = `passgen-vault-item-v1:${userId}:${itemId}`;
 
@@ -242,7 +255,9 @@ export async function decryptVaultItem(
   const associatedData = `passgen-vault-item-v1:${userId}:${itemId}`;
   const plaintext = await decrypt(vaultKey, nonce, ciphertext, associatedData);
   const json = new TextDecoder().decode(plaintext);
-  return JSON.parse(json);
+  const payload: VaultItemPayload = JSON.parse(json);
+  readSavedPassword(payload);
+  return payload;
 }
 
 // Memory cleanup - best effort to overwrite sensitive data

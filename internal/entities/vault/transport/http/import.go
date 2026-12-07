@@ -2,6 +2,8 @@ package http
 
 import (
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
 	"encoding/json/jsontext"
 	json "encoding/json/v2"
 	"errors"
@@ -12,6 +14,7 @@ import (
 )
 
 const importPath = "/api/vault/import"
+const importSnapshotHeader = "X-Vault-Import-Snapshot"
 
 // 32 MiB fits 16 MiB of nonce+ciphertext encoded as base64url, plus per-row JSON
 // overhead and escaping even for maximum-length IDs on all 10,000 rows.
@@ -22,13 +25,26 @@ var errDuplicateImportID = errors.New("duplicate record id")
 var errVaultImportLimit = errors.New("vault backup exceeds batch limits")
 
 type vaultImporter interface {
-	ImportItems(ctx context.Context, userID string, items []sqlite.Item) (sqlite.VaultImportResult, error)
+	ImportItems(ctx context.Context, userID string, batch sqlite.VaultImportBatch) (sqlite.VaultImportResult, error)
 }
 
 func (h *Handler) importVault(w http.ResponseWriter, r *http.Request, userID string) {
 	if r.ContentLength > maxVaultImportBody {
 		writeError(w, http.StatusRequestEntityTooLarge, "request body too large")
 		return
+	}
+	var snapshot *[sha256.Size]byte
+	if values := r.Header.Values(importSnapshotHeader); len(values) != 0 {
+		if len(values) != 1 || len(values[0]) != base64.RawURLEncoding.EncodedLen(sha256.Size) {
+			writeError(w, http.StatusBadRequest, "invalid vault import snapshot")
+			return
+		}
+		digest, err := base64.RawURLEncoding.Strict().DecodeString(values[0])
+		if err != nil || len(digest) != sha256.Size {
+			writeError(w, http.StatusBadRequest, "invalid vault import snapshot")
+			return
+		}
+		snapshot = new([sha256.Size]byte(digest))
 	}
 	items, err := decodeVaultImport(http.MaxBytesReader(w, r.Body, maxVaultImportBody))
 	switch {
@@ -43,8 +59,10 @@ func (h *Handler) importVault(w http.ResponseWriter, r *http.Request, userID str
 		writeError(w, http.StatusBadRequest, err.Error())
 		return
 	}
-	result, err := h.importer.ImportItems(r.Context(), userID, items)
+	result, err := h.importer.ImportItems(r.Context(), userID, sqlite.VaultImportBatch{Items: items, Snapshot: snapshot})
 	switch {
+	case errors.Is(err, sqlite.ErrVaultImportSnapshotChanged):
+		writeErrorCode(w, http.StatusConflict, "vault_import_snapshot_changed", "Vault changed; reload it before importing again")
 	case errors.Is(err, sqlite.ErrVaultFull):
 		writeError(w, http.StatusForbidden, "vault is full")
 	case err != nil:
@@ -83,7 +101,11 @@ func decodeVaultImport(body io.Reader) ([]sqlite.Item, error) {
 		if _, duplicate := seen[row.ID]; duplicate {
 			return nil, errDuplicateImportID
 		}
-		item, err := row.decode()
+		maxCiphertextSize := sqlite.MaxVaultCiphertextSize
+		if sqlite.IsSavedVaultItemID(row.ID) {
+			maxCiphertextSize = sqlite.MaxSavedVaultCiphertextSize
+		}
+		item, err := row.decode(maxCiphertextSize)
 		if err != nil {
 			return nil, err
 		}

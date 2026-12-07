@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { clearSensitiveData, createVaultEnvelope, decodeBase64, encodeBase64, openVaultEnvelope } from './crypto';
+import { clearSensitiveData, createVaultEnvelope, decodeBase64, decryptVaultItem, encodeBase64, encrypt, encryptVaultItem, openVaultEnvelope, type VaultItemPayload } from './crypto';
 
 describe('vault envelope', () => {
   it('stores versioned PBKDF2 parameters and opens the vault key', async () => {
@@ -37,5 +37,35 @@ describe('sensitive data cleanup', () => {
     const value = new Uint8Array([1, 2, 3, 4]);
     clearSensitiveData(value);
     expect(value).toEqual(new Uint8Array(4));
+  });
+});
+
+describe('vault item payload', () => {
+  const key = new Uint8Array(32).fill(9);
+  const user = 'fixture-user';
+  const item = 'fixture-item';
+  const legacy: VaultItemPayload = {
+    domain: 'https://Fixture.example.',
+    account: ' fixture account ',
+    rules: { length: 18.5, digits: true, symbols: false },
+  };
+
+  it.each([legacy, { ...legacy, savedPassword: '  Test-é\u0301🔑  ' }])('opens exact values on the existing vault item format', async (payload) => {
+    const sealed = await encryptVaultItem(key, user, item, payload);
+
+    expect(sealed.version).toBe(1);
+    await expect(decryptVaultItem(key, user, item, sealed.nonce, sealed.ciphertext)).resolves.toStrictEqual(payload);
+  });
+
+  it.each([null, false, 123456, '', 'short', 'X'.repeat(129)])('rejects invalid saved password fields in encrypted data', async (savedPassword) => {
+    const plaintext = new TextEncoder().encode(JSON.stringify({ ...legacy, savedPassword }));
+    const { nonce, ciphertext } = await encrypt(key, plaintext, `passgen-vault-item-v1:${user}:${item}`);
+
+    await expect(decryptVaultItem(key, user, item, nonce, ciphertext)).rejects.toThrow('Invalid saved password');
+  });
+
+  it('does not silently omit an explicitly undefined saved password when sealing', async () => {
+    await expect(encryptVaultItem(key, user, item, { ...legacy, savedPassword: undefined }))
+      .rejects.toThrow('Invalid saved password');
   });
 });

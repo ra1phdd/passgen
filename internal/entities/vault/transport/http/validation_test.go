@@ -47,7 +47,7 @@ func (m *mockRepository) CreateItem(context.Context, string, sqlite.Item) (strin
 	panic("unexpected create")
 }
 
-func (m *mockRepository) ImportItems(context.Context, string, []sqlite.Item) (sqlite.VaultImportResult, error) {
+func (m *mockRepository) ImportItems(context.Context, string, sqlite.VaultImportBatch) (sqlite.VaultImportResult, error) {
 	panic("unexpected import")
 }
 

@@ -46,6 +46,90 @@
   gap: var(--space-3);
 }
 
+.vault-transfer-entries {
+  display: grid;
+  gap: var(--space-2);
+  min-inline-size: 0;
+  padding: var(--space-2);
+  border: var(--border-width) solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+
+  legend {
+    padding-inline: var(--space-1);
+    font-weight: var(--font-medium);
+  }
+}
+
+.vault-transfer-entry-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--space-2);
+  font-size: var(--text-xs);
+  color: var(--color-text-secondary);
+
+  button:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+}
+
+.vault-transfer-entry-list {
+  margin: 0;
+  padding: 0;
+  max-block-size: 14rem;
+  overflow: auto;
+  list-style: none;
+
+  li + li {
+    border-block-start: var(--border-width) solid var(--color-border-subtle);
+  }
+
+  label {
+    grid-template-columns: auto minmax(0, 1fr);
+    align-items: start;
+    min-block-size: 2rem;
+    padding: var(--space-2);
+    color: var(--color-text);
+    letter-spacing: normal;
+    text-transform: none;
+    cursor: pointer;
+  }
+
+  input {
+    inline-size: 1rem;
+    block-size: 1rem;
+    margin: 0;
+    accent-color: var(--color-accent);
+  }
+
+  .muted {
+    grid-column: 2;
+  }
+
+  @media (pointer: coarse) {
+    label {
+      min-block-size: 2.75rem;
+    }
+  }
+}
+
+.vault-transfer-entry-name {
+  overflow-wrap: anywhere;
+}
+
+.vault-recovery-key {
+  display: grid;
+  gap: var(--space-2);
+
+  code {
+    padding: var(--space-2);
+    border: var(--border-width) solid var(--color-border);
+    overflow-wrap: anywhere;
+    user-select: all;
+  }
+}
+
 .vault-transfer-submit[data-complete]:disabled {
   opacity: 1;
   min-height: var(--height-input);
@@ -62,4 +146,10 @@
   overflow: hidden;
   clip-path: inset(50%);
   white-space: nowrap;
+}
+
+.vault-transfer-result {
+  display: block;
+  margin-block-start: var(--space-3);
+  font-size: var(--text-sm);
 }

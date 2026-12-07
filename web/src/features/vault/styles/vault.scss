@@ -247,6 +247,19 @@
   }
 }
 
+.saved-record-badge {
+  display: block;
+  width: fit-content;
+  max-width: 100%;
+  padding: var(--space-1) var(--space-2);
+  border: var(--border-width) solid var(--color-border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--color-bg);
+  color: var(--color-text-secondary);
+  font-size: var(--text-2xs);
+  overflow-wrap: anywhere;
+}
+
 .item-rules {
   display: grid;
   grid-template-columns: auto repeat(2, 15px);

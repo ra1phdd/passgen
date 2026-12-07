@@ -15,6 +15,7 @@ const name = 'passgen-browser-fixture-' + randomUUID().slice(0, 12)
 const volume = name + '-db'
 const restored = name + '-restored'
 const transferVolume = name + '-transfer'
+const portableVolume = name + '-portable'
 const helper = process.env.PASSGEN_RESTORE_HELPER || 'golang:1.27.2-bookworm'
 let step = 'startup'
 const fixturePassword = 'Fixture!BlueDragon-Ocean-4826'
@@ -68,7 +69,7 @@ async function sampleVaultReads(client, url) {
 }
 
 async function cleanup() {
-  for (const args of [['rm', '-f', name], ['volume', 'rm', volume], ['volume', 'rm', restored], ['volume', 'rm', transferVolume]]) {
+  for (const args of [['rm', '-f', name], ['volume', 'rm', volume], ['volume', 'rm', restored], ['volume', 'rm', transferVolume], ['volume', 'rm', portableVolume]]) {
     try { docker(args) } catch {}
   }
 }
@@ -84,12 +85,12 @@ async function run() {
     writeFileSync(join(scratch, 'opaque'), opaque + '\n', { mode: 0o444 })
     writeFileSync(join(scratch, 'totp'), randomBytes(32).toString('hex') + '\n', { mode: 0o444 })
     docker(['volume', 'create', volume])
-    const start = target => docker(['run', '--pull=never', '-d', '--name', name, '--mount', `type=volume,source=${target},target=/var/lib/passgen`,
+    const start = (target, keyDir = scratch) => docker(['run', '--pull=never', '-d', '--name', name, '--mount', `type=volume,source=${target},target=/var/lib/passgen`,
       '-p', `127.0.0.1:${port}:8080`, '-e', `PASSGEN_PUBLIC_ORIGIN=${origin}`, '-e', 'PASSGEN_COOKIE_SECURE=false',
       '-e', 'PASSGEN_FRONTEND_ADDR=0.0.0.0:8080', '-e', 'PASSGEN_BACKEND_ADDR=127.0.0.1:8090',
       '-e', 'PASSGEN_BACKEND_PROXY_URL=http://127.0.0.1:8090', '-e', `PASSGEN_BASE_PATH=${prefix}`,
-      '--mount', `type=bind,source=${join(scratch, 'opaque')},target=/run/keys/opaque,readonly`,
-      '--mount', `type=bind,source=${join(scratch, 'totp')},target=/run/keys/totp,readonly`,
+      '--mount', `type=bind,source=${join(keyDir, 'opaque')},target=/run/keys/opaque,readonly`,
+      '--mount', `type=bind,source=${join(keyDir, 'totp')},target=/run/keys/totp,readonly`,
       '-e', 'PASSGEN_OPAQUE_SERVER_MATERIAL=file:///run/keys/opaque', '-e', 'PASSGEN_TOTP_ENCRYPTION_KEY=file:///run/keys/totp', '-e', 'PASSGEN_DATABASE_PATH=/var/lib/passgen/passgen.db', image])
     const waitReady = async () => {
       for (let attempt = 0; attempt < 45; attempt++) {
@@ -112,6 +113,7 @@ async function run() {
     await context.route('**/*', (route) => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort())
     const page = await context.newPage()
     const statuses = []
+    let portableBackup
     page.on('response', r => { const p = new URL(r.url()).pathname; if (p.includes('/api/')) statuses.push([r.request().method(), p, r.status()]) })
     try {
       step = 'bootstrap through shipped WASM'
@@ -126,7 +128,13 @@ async function run() {
       await page.locator('button.create-button').click()
       const creation = page.getByRole('dialog', { name: 'Новая запись' })
       await creation.locator('[name=domain]').fill('example.test')
-      await creation.locator('[name=account]').fill('fixture-account')
+      const nearLimit = process.env.PASSGEN_DRILL_TRANSFER === '1'
+      const fixtureAccount = nearLimit ? 'a'.repeat(3900) : 'fixture-account'
+      await creation.locator('[name=account]').fill(fixtureAccount)
+      if (nearLimit) {
+        await creation.getByRole('button', { name: /^Правила/ }).click()
+        await creation.getByRole('spinbutton', { name: 'Длина' }).fill('128')
+      }
       const withRefresh = process.env.PASSGEN_DRILL_REFRESH_CREATE === '1'
       const commitBeforeRefresh = withRefresh && process.env.PASSGEN_DRILL_COMMIT_BEFORE_REFRESH === '1'
       let interruptedPayload
@@ -226,6 +234,39 @@ async function run() {
         const checks = JSON.parse(readFileSync(await exported.path(), 'utf8'))
         assert(Array.isArray(checks) && checks.length === 1 && checks[0].password === generated, 'JSON must contain the same generated password')
         await exported.delete()
+        // Verify a real file contains only chosen entries, not just checkbox state.
+        await closeTransfer()
+        await page.locator('button.create-button').click()
+        const exclude = page.getByRole('dialog', { name: 'Новая запись' })
+        await exclude.locator('[name=domain]').fill('exclude.test')
+        await exclude.locator('[name=account]').fill('fixture-account')
+        await exclude.getByRole('button', { name: 'Создать', exact: true }).click()
+        await page.getByRole('heading', { name: 'exclude.test', exact: true }).waitFor({ timeout: 12000 })
+        await openTransfer()
+        const excludedEntry = transfer.getByRole('checkbox', { name: /exclude\.test/ })
+        assert(await excludedEntry.isChecked(), 'entries must be selected by default')
+        await excludedEntry.uncheck()
+        await transfer.getByLabel('Формат', { exact: true }).selectOption('json')
+        await transfer.getByText('Я понимаю риск открытого файла', { exact: true }).click()
+        const filtered = await download('Скачать пароли')
+        const filteredRows = JSON.parse(readFileSync(await filtered.path(), 'utf8'))
+        assert(Array.isArray(filteredRows) && filteredRows.length === 1 && filteredRows[0].domain === 'example.test', 'export must include only the selected entry')
+        await filtered.delete()
+        await transfer.getByRole('button', { name: 'Копия .passgen', exact: true }).click()
+        assert(!(await transfer.getByRole('checkbox', { name: /exclude\.test/ }).isChecked()), 'export selection must survive tab changes')
+        await transfer.getByRole('button', { name: 'Выбрать все', exact: true }).click()
+        const twoRecordBackup = await download('Скачать .passgen')
+        const multiFile = join(scratch, 'two-records.passgen')
+        await twoRecordBackup.saveAs(multiFile)
+        const multiKey = await transfer.locator('.vault-recovery-key code').textContent()
+        assert(multiKey && /^[A-Za-z0-9_-]{43}$/.test(multiKey), 'two-record archive must have a recovery key')
+        await twoRecordBackup.delete()
+        await closeTransfer()
+        await page.getByRole('button', { name: 'Удалить запись', exact: true }).click()
+        await page.getByRole('dialog', { name: 'Удалить запись?' }).getByRole('button', { name: 'Удалить', exact: true }).click()
+        await page.getByRole('button', { name: /exclude\.test/ }).waitFor({ state: 'detached' })
+        await openTransfer()
+        await transfer.getByLabel('Формат', { exact: true }).selectOption('json')
         step = 'download AES ZIP'
         await transfer.getByText('Защитить паролем (AES ZIP)', { exact: true }).click()
         await transfer.getByLabel('Пароль архива', { exact: true }).fill('Archive-fixture-passphrase')
@@ -241,6 +282,10 @@ async function run() {
         const backup = await download('Скачать .passgen')
         const backupFile = join(scratch, 'fixture.passgen')
         await backup.saveAs(backupFile)
+        const recoveryKey = await transfer.locator('.vault-recovery-key code').textContent()
+        assert(recoveryKey && /^[A-Za-z0-9_-]{43}$/.test(recoveryKey), 'backup must display a separate recovery key')
+        assert(!readFileSync(backupFile).includes(Buffer.from(recoveryKey)), 'the recovery key must not be stored in its archive')
+        portableBackup = { file: backupFile, key: recoveryKey, multiFile, multiKey }
         await backup.delete()
         await closeTransfer()
 
@@ -265,12 +310,17 @@ async function run() {
         await openTransfer()
         await transfer.getByRole('button', { name: 'Импорт .passgen', exact: true }).click()
         await transfer.getByLabel('Файл .passgen').setInputFiles(backupFile)
+        await transfer.getByLabel('Ключ восстановления').fill(recoveryKey)
+        await transfer.getByRole('button', { name: 'Открыть архив', exact: true }).click()
         await transfer.getByLabel('Текущий мастер-пароль').fill(fixturePassword)
         await transfer.getByRole('button', { name: 'Восстановить записи' }).click()
         await transfer.getByRole('status').filter({ hasText: 'Добавлено: 1.' }).waitFor({ timeout: 12000 })
+        await transfer.getByLabel('Файл .passgen').setInputFiles(backupFile)
+        await transfer.getByLabel('Ключ восстановления').fill(recoveryKey)
+        await transfer.getByRole('button', { name: 'Открыть архив', exact: true }).click()
         await transfer.getByLabel('Текущий мастер-пароль').fill(fixturePassword)
         await transfer.getByRole('button', { name: 'Восстановить записи' }).click()
-        await transfer.getByRole('status').filter({ hasText: 'Пропущено: 1.' }).waitFor({ timeout: 12000 })
+        await transfer.getByRole('status').filter({ hasText: 'Дубликатов не добавлено: 1.' }).waitFor({ timeout: 12000 })
         await closeTransfer()
         await page.getByRole('button', { name: /example\.test/ }).first().click({ timeout: 12000 })
         assert(await page.getByRole('button', { name: 'Показать пароль' }).textContent() === generated, 'import must preserve generated password')
@@ -328,6 +378,88 @@ async function run() {
       await page.getByRole('heading', { name: 'Вход', exact: true }).waitFor({ timeout: 12000 })
       assert(interruptedStatus === 201 || statuses.some(([m,p,s]) => m === 'POST' && p.endsWith('/vault/items') && s === 201))
       assert(statuses.some(([m,p,s]) => m === 'POST' && p.endsWith('/totp/verify') && s === 200))
+      if (portableBackup) {
+        step = 'restore the portable backup into a new account with independent server keys'
+        await context.close()
+        docker(['rm', '-f', name])
+        const keyDir = mkdtempSync(join(scratch, 'destination-'))
+        const newOpaque = execFileSync('go', ['run', './cmd/opaque-keygen'], { encoding: 'utf8', timeout: 35000 }).trim()
+        assert(newOpaque !== opaque, 'the destination must use different server material')
+        writeFileSync(join(keyDir, 'opaque'), newOpaque + '\n', { mode: 0o444 })
+        writeFileSync(join(keyDir, 'totp'), randomBytes(32).toString('hex') + '\n', { mode: 0o444 })
+        docker(['volume', 'create', portableVolume])
+        start(portableVolume, keyDir)
+        await waitReady()
+        const destinationLogs = docker(['logs', name]).replace(/\x1b\[[0-9;]*m/g, '')
+        const setup = destinationLogs.match(/\bsetup_token\s*[=:]\s*["']?([A-Za-z0-9_-]{43})(?=\s|["']|$)/)?.[1]
+        assert(setup, 'destination bootstrap token missing')
+        const destinationContext = await browser.newContext()
+        await destinationContext.route('**/*', route => route.request().url().startsWith(origin + '/') ? route.continue() : route.abort())
+        const target = await destinationContext.newPage()
+        const targetMaster = 'Different-fixture-master!25'
+        await target.goto(url + '/')
+        await target.getByRole('heading', { name: 'Создайте администратора' }).waitFor({ timeout: 12000 })
+        await target.locator('input[name=username]').fill('fixture-destination')
+        await target.locator('input[name=password]').fill(targetMaster)
+        await target.locator('input[name=token]').fill(setup)
+        await target.getByRole('button', { name: 'Создать', exact: true }).click()
+        await target.getByRole('button', { name: 'Импорт и экспорт', exact: true }).click({ timeout: 12000 })
+        const targetTransfer = target.getByRole('dialog', { name: 'Импорт и экспорт' })
+        await targetTransfer.getByRole('button', { name: 'Импорт .passgen', exact: true }).click()
+        await targetTransfer.getByLabel('Файл .passgen').setInputFiles(portableBackup.multiFile)
+        await targetTransfer.getByLabel('Ключ восстановления').fill(portableBackup.multiKey)
+        await targetTransfer.getByRole('button', { name: 'Открыть архив', exact: true }).click()
+        const omit = targetTransfer.getByRole('checkbox', { name: /exclude\.test/ })
+        await omit.waitFor()
+        assert(await omit.isChecked(), 'import selection must default to all entries')
+        await targetTransfer.getByRole('button', { name: 'Снять выбор', exact: true }).click()
+        await targetTransfer.getByRole('checkbox', { name: /example\.test/ }).check()
+        await targetTransfer.getByLabel('Текущий мастер-пароль').fill(targetMaster)
+        await targetTransfer.getByRole('button', { name: 'Восстановить записи' }).click()
+        await targetTransfer.getByRole('status').filter({ hasText: 'Добавлено: 1.' }).waitFor({ timeout: 12000 })
+        // Same archive and same selection must be a duplicate, even after re-reading the file.
+        await targetTransfer.getByLabel('Файл .passgen').setInputFiles(portableBackup.multiFile)
+        await targetTransfer.getByLabel('Ключ восстановления').fill(portableBackup.multiKey)
+        await targetTransfer.getByRole('button', { name: 'Открыть архив', exact: true }).click()
+        await targetTransfer.getByRole('checkbox', { name: /exclude\.test/ }).uncheck()
+        await targetTransfer.getByLabel('Текущий мастер-пароль').fill(targetMaster)
+        await targetTransfer.getByRole('button', { name: 'Восстановить записи' }).click()
+        await targetTransfer.getByRole('status').filter({ hasText: 'Дубликатов не добавлено: 1.' }).waitFor({ timeout: 12000 })
+        // A separate export can still add a saved copy of the same password.
+        await targetTransfer.getByLabel('Файл .passgen').setInputFiles(portableBackup.file)
+        await targetTransfer.getByLabel('Ключ восстановления').fill(portableBackup.key)
+        await targetTransfer.getByRole('button', { name: 'Открыть архив', exact: true }).click()
+        await targetTransfer.getByLabel('Текущий мастер-пароль').fill(targetMaster)
+        await targetTransfer.getByRole('button', { name: 'Восстановить записи' }).click()
+        await targetTransfer.getByRole('status').filter({ hasText: 'Добавлено: 1.' }).waitFor({ timeout: 12000 })
+        await targetTransfer.getByRole('button', { name: 'Закрыть импорт и экспорт' }).click()
+        await target.getByRole('button', { name: 'Выйти', exact: true }).click()
+        await target.getByRole('heading', { name: 'Вход', exact: true }).waitFor({ timeout: 12000 })
+        await target.locator('input[name=username]').fill('fixture-destination')
+        await target.locator('input[name=password]').fill(targetMaster)
+        await target.getByRole('button', { name: 'Войти', exact: true }).click()
+        const savedRows = target.getByRole('button', { name: /example\.test/ })
+        await savedRows.nth(1).waitFor({ timeout: 12000 })
+        assert.equal(await savedRows.count(), 2, 'only a separate archive should add another saved copy')
+        assert.equal(await target.getByRole('button', { name: /exclude\.test/ }).count(), 0, 'unselected import entry must not be added')
+        await savedRows.first().click({ timeout: 12000 })
+        await target.getByText('Сохранённый · только чтение', { exact: true }).first().waitFor({ timeout: 12000 })
+        const revealSaved = target.getByRole('button', { name: 'Показать пароль' })
+        await revealSaved.click({ timeout: 12000 })
+        const saved = await target.getByRole('button', { name: 'Скрыть пароль' }).textContent({ timeout: 12000 })
+        assert(saved === generated, 'the destination master password must unlock the original saved password without recovery')
+        assert.equal(await target.getByRole('button', { name: 'Сгенерировать', exact: true }).count(), 0)
+        await target.getByRole('button', { name: 'Импорт и экспорт', exact: true }).click()
+        await targetTransfer.getByLabel('Формат', { exact: true }).selectOption('json')
+        await targetTransfer.getByText('Я понимаю риск открытого файла', { exact: true }).click()
+        const [copy] = await Promise.all([target.waitForEvent('download', { timeout: 12000 }), targetTransfer.getByRole('button', { name: 'Скачать пароли', exact: true }).click()])
+        const reexported = JSON.parse(readFileSync(await copy.path(), 'utf8'))
+        assert(Array.isArray(reexported) && reexported.length === 2 && reexported.every(row => row.account === fixtureAccount && row.password === generated),
+          're-export must preserve both near-limit saved records without truncation')
+        await copy.delete()
+        await destinationContext.close()
+        console.log(`${prefix || '/'}: import with new server keys and a new account preserved the read-only password after fresh sign-in`)
+      }
       console.log(`${prefix || '/'}: restore drill passed in ${elapsed}s: WAL-consistent SQLite backup, intact references, original OPAQUE/TOTP keys, prior session invalidated, restored record derives the same password`)
       if (withRefresh) console.log(`${prefix || '/'}: Chrome reload and ${commitBeforeRefresh ? 'reconciliation after a lost response' : 'exact encrypted create retry'} passed`)
     } catch (error) {

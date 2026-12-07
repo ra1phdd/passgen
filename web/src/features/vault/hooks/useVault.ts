@@ -1,6 +1,6 @@
 import { useState, useEffect, useLayoutEffect, useMemo, useCallback, useRef } from 'react'
 import { vaultAPI, type VaultItem as EncryptedVaultItem } from '../../../core/api'
-import { encryptVaultItem, decryptVaultItem } from '../../../core/crypto'
+import { encryptVaultItem, decryptVaultItem, type VaultItemPayload } from '../../../core/crypto'
 import { normalizeAccount, normalizeDomain, validateRules, type PasswordRules } from '../../../generator'
 import { filterAndSortItems } from '../../../core/storage/session-state'
 import { humanizeError } from '../../../utils/errors'
@@ -9,11 +9,7 @@ import {
   readPendingVaultCreate, savePendingVaultCreate,
 } from './pendingVaultCreate'
 
-export interface VaultItem extends EncryptedVaultItem {
-  domain: string
-  account: string
-  rules: PasswordRules
-}
+export interface VaultItem extends EncryptedVaultItem, VaultItemPayload {}
 
 type CreateIntent = { owner: string; item: Omit<VaultItem, 'revision'> }
 type CreateResult = { item?: VaultItem; error?: string }
@@ -316,7 +312,7 @@ export function useVault(
       if (!restored) return {}
       const item = await openRecord(vaultKey, userId, { ...restored.request, revision: '' })
       if (!isCurrent()) return {}
-      if (!item || validateWritableRules(item.rules)) {
+      if (!item || 'savedPassword' in item || validateWritableRules(item.rules)) {
         setRecoveryState(markPendingVaultCreateInvalid(userId, restored.request.id))
         return {}
       }
@@ -342,6 +338,10 @@ export function useVault(
 
   const updateItem = async (item: VaultItem) => {
     if (!vaultKey || !userId) return
+    if ('savedPassword' in item || items.some((current) => current.id === item.id && 'savedPassword' in current)) {
+      setError('Сохранённый пароль доступен только для чтения.')
+      return
+    }
 
     try {
       const validationError = validateWritableRules(item.rules)
@@ -429,7 +429,7 @@ function validateWritableRules(rules: PasswordRules) {
   return validateRules(rules)
 }
 
-async function openRecord(key: Uint8Array, userId: string, item: EncryptedVaultItem): Promise<VaultItem | null> {
+export async function openRecord(key: Uint8Array, userId: string, item: EncryptedVaultItem): Promise<VaultItem | null> {
   if (!item || item.version !== 1 || typeof item.id !== 'string' || typeof item.revision !== 'string'
     || typeof item.nonce !== 'string' || typeof item.ciphertext !== 'string') return null
   try {
@@ -438,8 +438,12 @@ async function openRecord(key: Uint8Array, userId: string, item: EncryptedVaultI
     if (!payload || typeof payload.domain !== 'string' || !payload.domain || typeof payload.account !== 'string'
       || !payload.rules || !Number.isFinite(payload.rules.length) || typeof payload.rules.digits !== 'boolean'
       || typeof payload.rules.symbols !== 'boolean' || validateRules(payload.rules)) return null
-    const { domain, account, rules } = payload
-    return { ...item, domain, account, rules }
+    const { id, revision, nonce, ciphertext, version } = item
+    const { domain, account, rules, savedPassword } = payload
+    return {
+      id, revision, nonce, ciphertext, version, domain, account, rules,
+      ...('savedPassword' in payload ? { savedPassword } : {}),
+    }
   } catch {
     return null
   }

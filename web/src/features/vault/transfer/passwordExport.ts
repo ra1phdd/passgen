@@ -1,5 +1,5 @@
 import { BlobReader, BlobWriter, ZipWriter } from '@zip.js/zip.js/index-native.js'
-import type { VaultItemPayload } from '../../../core/crypto'
+import { readSavedPassword, type VaultItemPayload } from '../../../crypto'
 import { generatePassword } from '../../../generator'
 
 export type PasswordExportFormat = 'txt' | 'csv' | 'json'
@@ -55,13 +55,14 @@ export async function buildPasswordExport({
   if (archivePassword === '') throw new Error('Archive passphrase must not be empty')
   const rows: PasswordExportRow[] = []
   try {
-    for (const { domain, account, rules } of entries) {
+    for (const entry of entries) {
       requireCurrent()
+      const { domain, account, rules } = entry
       // Historical fractional lengths are valid inputs to derivation; do not round them.
       if (!Number.isFinite(rules.length) || typeof rules.digits !== 'boolean' || typeof rules.symbols !== 'boolean') {
         throw new Error('Invalid saved password rules')
       }
-      const password = await generatePassword(vaultKey, domain, account, rules)
+      const password = readSavedPassword(entry) ?? await generatePassword(vaultKey, domain, account, rules)
       requireCurrent()
       rows.push({ domain, account, password })
     }

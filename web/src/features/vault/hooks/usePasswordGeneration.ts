@@ -1,4 +1,4 @@
-import { useState, useEffect, useCallback, useRef } from 'react'
+import { useState, useEffect, useLayoutEffect, useCallback, useRef } from 'react'
 import { generatePassword, type PasswordRules } from '../../../generator'
 import type { VaultItem } from './useVault'
 
@@ -31,11 +31,15 @@ export function usePasswordGeneration(
   const copyIdRef = useRef(0)
   const latestCopyRef = useRef<ClipboardCopy | null>(null)
   const ownedCopyRef = useRef<ClipboardCopy | null>(null)
+  const isSaved = !!selected && 'savedPassword' in selected
+  const savedPassword = selected?.savedPassword
   const savedRules = !!selected && rulesMatch(rules, selected.rules)
   // Older versions could save fractional lengths. Keep deriving their original password
   // without allowing new drafts to generate or save with those rules.
-  const canGenerate = isValidPasswordLength(rules.length) || (
-    savedRules && rules.length >= PASSWORD_LENGTH_MIN && rules.length <= PASSWORD_LENGTH_MAX
+  const canGenerate = !isSaved && (
+    isValidPasswordLength(rules.length) || (
+      savedRules && rules.length >= PASSWORD_LENGTH_MIN && rules.length <= PASSWORD_LENGTH_MAX
+    )
   )
 
   const clearClipboardCopy = useCallback(async (copy: ClipboardCopy) => {
@@ -69,40 +73,42 @@ export function usePasswordGeneration(
     if (copy) void clearClipboardCopy(copy)
   }, [clearClipboardCopy])
 
-  // Generate password when selection or rules change
-  useEffect(() => {
+  // Hide the previous record before painting a new selection or rules change.
+  useLayoutEffect(() => {
     const generation = ++generationRef.current
     setSecretVisible(false)
     setCopied(false)
     setError('')
-    if (!vaultKey || !selected || !canGenerate) {
+    if (!vaultKey || !selected) {
       setSecret('')
       setGenerating(false)
       return
     }
 
-    setSecret('')
-    setGenerating(true)
-    generatePassword(vaultKey, selected.domain, selected.account, rules)
-      .then((value) => {
-        if (generation === generationRef.current) {
-          setSecret(value)
-          setGenerating(false)
-        }
-      })
-      .catch(() => {
-        if (generation === generationRef.current) {
-          setSecret('')
-          setError('Не удалось сгенерировать пароль')
-          setGenerating(false)
-        }
-      })
+    setSecret(savedPassword ?? '')
+    setGenerating(canGenerate)
+    if (canGenerate) {
+      generatePassword(vaultKey, selected.domain, selected.account, rules)
+        .then((value) => {
+          if (generation === generationRef.current) {
+            setSecret(value)
+            setGenerating(false)
+          }
+        })
+        .catch(() => {
+          if (generation === generationRef.current) {
+            setSecret('')
+            setError('Не удалось сгенерировать пароль')
+            setGenerating(false)
+          }
+        })
+    }
 
     return () => {
       generationRef.current++
       clearOwnedClipboard()
     }
-  }, [vaultKey, selected?.id, selected?.domain, selected?.account, rules.length, rules.digits, rules.symbols, canGenerate, clearOwnedClipboard])
+  }, [vaultKey, selected?.id, selected?.domain, selected?.account, savedPassword, rules.length, rules.digits, rules.symbols, canGenerate, clearOwnedClipboard])
 
   // Clear copied state after delay
   useEffect(() => {
@@ -134,7 +140,7 @@ export function usePasswordGeneration(
   }
 
   const copySecret = async () => {
-    if (!savedRules || !secret) return
+    if (!vaultKey || (!isSaved && !savedRules) || !secret) return
 
     if (!navigator.clipboard?.writeText) {
       throw new Error('Clipboard API unavailable')
@@ -160,6 +166,12 @@ export function usePasswordGeneration(
 
   const toggleSecretVisible = () => setSecretVisible((v) => !v)
 
+  const openSavedSecret = () => {
+    if (!vaultKey || !isSaved) return
+    setSecretVisible(false)
+    setSecret(savedPassword ?? '')
+  }
+
   const closeSecret = () => {
     generationRef.current++
     clearOwnedClipboard()
@@ -179,6 +191,7 @@ export function usePasswordGeneration(
     generate,
     copySecret,
     toggleSecretVisible,
+    openSavedSecret,
     closeSecret,
   }
 }
